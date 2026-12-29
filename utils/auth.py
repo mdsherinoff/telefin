@@ -35,7 +35,12 @@ def verify_token(secret: bytes, token: str | None, now: float | None = None) -> 
     except ValueError:
         return False
 
-    if not hmac.compare_digest(signature, _sign(secret, expires)):
+    # Bytes, not str: compare_digest raises TypeError on non-ASCII str, and
+    # a cookie is attacker-controlled.
+    if not hmac.compare_digest(
+        signature.encode("utf-8", "surrogateescape"),
+        _sign(secret, expires).encode(),
+    ):
         return False
 
     return expires > (now if now is not None else time.time())

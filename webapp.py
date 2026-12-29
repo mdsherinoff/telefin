@@ -89,6 +89,12 @@ def _settings_values() -> dict[str, str]:
     return values
 
 
+class _LockedOut(Exception):
+    def __init__(self, wait: int) -> None:
+        super().__init__(wait)
+        self.wait = wait
+
+
 def _saved_settings() -> dict[str, str]:
     if not SETTINGS_PATH.is_file():
         return {}
@@ -203,45 +209,52 @@ def create_app(
     def client_key(request: Request) -> str:
         return request.client.host if request.client else "unknown"
 
+    def basic_auth_ok(headers, key: str) -> bool:
+        # Every Basic credential check goes through the login limiter, so
+        # no endpoint (pages, API, WebSocket) can be used to guess the
+        # password faster than the login form. Raises _LockedOut while the
+        # client is locked out; only a valid session cookie gets in then.
+        creds = basic_credentials(headers)
+
+        if not creds:
+            return False
+
+        wait = limiter.retry_after(key)
+
+        if wait:
+            raise _LockedOut(wait)
+
+        if credentials_match(*creds, config.web_username, config.web_password):
+            limiter.reset(key)
+            return True
+
+        limiter.record_failure(key)
+        logger.warning("Failed dashboard login (HTTP Basic) from %s", key)
+        return False
+
     def is_authenticated(request: Request) -> bool:
-        if not auth_enabled:
+        if not auth_enabled or has_session(request.cookies):
             return True
 
-        if has_session(request.cookies):
-            return True
-
-        creds = basic_credentials(request.headers)
-        return bool(creds) and credentials_match(
-            *creds, config.web_username, config.web_password
-        )
+        try:
+            return basic_auth_ok(request.headers, client_key(request))
+        except _LockedOut:
+            return False
 
     def check_auth(request: Request) -> None:
         # No-op when no web credentials are configured (LAN-only use).
         if not auth_enabled or has_session(request.cookies):
             return
 
-        creds = basic_credentials(request.headers)
-
-        if creds:
-            # Wrong Basic credentials count toward the same lockout as the
-            # login form, so the API can't be used to bypass it.
-            key = client_key(request)
-            wait = limiter.retry_after(key)
-
-            if wait:
-                raise HTTPException(
-                    status_code=429,
-                    detail="Too many failed attempts",
-                    headers={"Retry-After": str(wait)},
-                )
-
-            if credentials_match(
-                *creds, config.web_username, config.web_password
-            ):
-                limiter.reset(key)
+        try:
+            if basic_auth_ok(request.headers, client_key(request)):
                 return
-
-            limiter.record_failure(key)
+        except _LockedOut as e:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed attempts",
+                headers={"Retry-After": str(e.wait)},
+            )
 
         # No WWW-Authenticate header: that would make browsers pop up their
         # own sign-in box instead of letting the dashboard redirect to /login.
@@ -254,10 +267,12 @@ def create_app(
         if has_session(websocket.cookies):
             return True
 
-        creds = basic_credentials(websocket.headers)
-        return bool(creds) and credentials_match(
-            *creds, config.web_username, config.web_password
-        )
+        key = websocket.client.host if websocket.client else "unknown"
+
+        try:
+            return basic_auth_ok(websocket.headers, key)
+        except _LockedOut:
+            return False
 
     @app.middleware("http")
     async def revalidate_static_files(request, call_next):
