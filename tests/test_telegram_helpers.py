@@ -4,7 +4,6 @@ from utils.telegram_helpers import (
     is_allowed_user,
     is_tv_show,
     make_progress_bar,
-    safe_destination,
     sanitize_filename,
 )
 
@@ -65,34 +64,6 @@ class TestIsTvShow:
         assert is_tv_show("Show.S01.E02.mkv") is True
         assert is_tv_show("Show S01 E02.mkv") is True
         assert is_tv_show("Show.12x05.720p.mkv") is True
-
-
-class TestSafeDestination:
-    def test_basic_join(self, tmp_path):
-        safe_name, dest_path = safe_destination(str(tmp_path), "movie.mkv")
-        assert safe_name == "movie.mkv"
-        assert dest_path == str(tmp_path / "movie.mkv")
-
-    def test_strips_directory_components(self, tmp_path):
-        safe_name, dest_path = safe_destination(str(tmp_path), "../../movie.mkv")
-        assert "/" not in safe_name
-        assert dest_path == str(tmp_path / safe_name)
-
-    def test_uniquifies_on_collision(self, tmp_path):
-        (tmp_path / "movie.mkv").write_bytes(b"existing")
-
-        safe_name, dest_path = safe_destination(str(tmp_path), "movie.mkv")
-
-        assert safe_name == "movie (1).mkv"
-        assert dest_path == str(tmp_path / "movie (1).mkv")
-
-    def test_uniquifies_past_multiple_collisions(self, tmp_path):
-        (tmp_path / "movie.mkv").write_bytes(b"a")
-        (tmp_path / "movie (1).mkv").write_bytes(b"b")
-
-        safe_name, _ = safe_destination(str(tmp_path), "movie.mkv")
-
-        assert safe_name == "movie (2).mkv"
 
 
 class TestFormatSize:

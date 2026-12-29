@@ -504,8 +504,9 @@ The.Movie.2024.mkv      ← treated as movie
 Updates never touch your data: the `.env`, the Telegram session file, the
 SQLite database and Docker's `settings.env` are all gitignored (and on the
 `./config` volume in Docker),
-so they survive every update. The database schema is unchanged between
-versions — no migration steps needed.
+so they survive every update. When a new version needs new database
+columns, TeleFin adds them automatically on its first start — no migration
+steps needed.
 
 ### Docker
 
