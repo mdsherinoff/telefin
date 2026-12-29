@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from telethon.errors import FloodWaitError
+from telethon.tl.types import MessageEmpty
 
 import db
 from config import Config
@@ -80,6 +81,9 @@ class DownloadQueue:
         self._import_task: asyncio.Task | None = None
         self._workers: list[asyncio.Task] = []
         self._cancel_requested: set[int] = set()
+        # Records a worker is processing and that can still be cancelled
+        # (cleared once the finished file is about to be moved into place).
+        self._running: set[int] = set()
         self._notify_task: asyncio.Task | None = None
         self._retention_task: asyncio.Task | None = None
 
@@ -214,32 +218,30 @@ class DownloadQueue:
         await self._publish(download_id, "queued")
         return True
 
-    def cancel(self, download_id: int) -> None:
-        # Interrupts an in-flight download_media() call by having the
-        # progress callback raise on its next tick. _run_worker persists
-        # the resulting status once the download actually aborts.
+    def cancel(self, download_id: int) -> bool:
+        # Interrupts an in-flight download: the progress callback raises on
+        # its next tick, and a download that ends any other way first is
+        # recorded as cancelled too. Returns False when no worker is
+        # running the record (anymore), so a cancel can't linger and hit a
+        # later retry of it.
+        if download_id not in self._running:
+            return False
+
         self._cancel_requested.add(download_id)
+        return True
 
     async def cancel_queued(self, download_id: int) -> bool:
         # Cancels a job that hasn't started downloading yet (including one
         # waiting out a retry delay), preserving its history (unlike delete,
-        # which removes the row entirely). _process claims records only
-        # while they are QUEUED, so nothing left in the queue can start it.
-        record = await self.db.get_download(download_id)
+        # which removes the row entirely). The status change is conditional,
+        # so it can't race a worker claiming the record; if a worker won,
+        # the cancel goes to the running download instead.
+        if await self.db.cancel_if_queued(download_id, error="Cancelled by user"):
+            self.forget(download_id)
+            await self._publish(download_id, "cancelled")
+            return True
 
-        if not record or record["status"] != db.STATUS_QUEUED:
-            return False
-
-        self.forget(download_id)
-
-        await self.db.update_download(
-            download_id,
-            status=db.STATUS_CANCELLED,
-            error="Cancelled by user",
-            completed_at=_now_iso(),
-        )
-        await self._publish(download_id, "cancelled")
-        return True
+        return self.cancel(download_id)
 
     async def renotify(self, download_id: int) -> str:
         # The Sonarr/Radarr scan command is fire-and-forget: if the title
@@ -415,12 +417,25 @@ class DownloadQueue:
                 self._queue.task_done()
 
     async def _run_job(self, index: int, job: Job) -> None:
+        self._running.add(job.download_id)
+
         try:
-            try:
-                await self._process(job)
-            except asyncio.CancelledError:
-                raise
-            except DownloadCancelled:
+            await self._process(job)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            # A cancel requested mid-download wins over whatever else ended
+            # it (e.g. a network error before the next progress tick).
+            if job.download_id in self._cancel_requested:
+                e = DownloadCancelled(f"Download {job.download_id} cancelled")
+            await self._record_failure(index, job, e)
+        finally:
+            self._running.discard(job.download_id)
+            self._cancel_requested.discard(job.download_id)
+
+    async def _record_failure(self, index: int, job: Job, error: Exception) -> None:
+        try:
+            if isinstance(error, DownloadCancelled):
                 logger.info("Job %s cancelled", job.download_id)
                 await self.db.update_download(
                     job.download_id,
@@ -430,15 +445,17 @@ class DownloadQueue:
                 )
                 await self._publish(job.download_id, "cancelled")
                 await self._edit(job.status_message, "Download cancelled")
-            except FloodWaitError as e:
-                await self._retry_after_flood_wait(job, e)
-            except Exception as e:
-                logger.exception("Worker %d crashed on job %s", index, job)
+            elif isinstance(error, FloodWaitError):
+                await self._retry_after_flood_wait(job, error)
+            else:
+                logger.error(
+                    "Worker %d failed on job %s", index, job, exc_info=error,
+                )
 
                 if job.attempt < self.config.max_download_retries:
-                    await self._retry_after_backoff(job, e)
+                    await self._retry_after_backoff(job, error)
                 else:
-                    await self._fail(job, str(e))
+                    await self._fail(job, str(error))
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -448,8 +465,6 @@ class DownloadQueue:
                 "Worker %d could not record the outcome of job %s",
                 index, job.download_id,
             )
-        finally:
-            self._cancel_requested.discard(job.download_id)
 
     async def _retry_after_backoff(self, job: Job, error: Exception) -> None:
         delay = self.config.retry_backoff_seconds * (2 ** job.attempt)
@@ -577,6 +592,15 @@ class DownloadQueue:
             # tmp_path; if it ever isn't, move the file that was written.
             if isinstance(downloaded, str) and downloaded != tmp_path:
                 tmp_path = downloaded
+
+            # Last point a cancel can take effect: one accepted after the
+            # final progress tick still wins. From here on cancel() refuses
+            # (the endpoint answers 409), so an accepted cancel never ends
+            # in a completed download.
+            if record["id"] in self._cancel_requested:
+                raise DownloadCancelled(f"Download {record['id']} cancelled")
+            self._running.discard(record["id"])
+
             os.replace(tmp_path, dest_path)
         except BaseException:
             if os.path.exists(tmp_path):
@@ -637,21 +661,19 @@ class DownloadQueue:
         return None
 
     async def _resolve_source_message(self, record: dict):
-        # For a fresh forward the message is reachable; for a retry we look it
-        # up again from Telegram, which may fail if the user deleted it.
-        try:
-            return await self.client.get_messages(
-                record["chat_id"],
-                ids=record["message_id"],
-            )
-        except FloodWaitError:
-            # Transient rate limiting, not "message gone" -- let it bubble
-            # up to _run_worker's flood-wait handling instead of failing
-            # the download outright.
-            raise
-        except Exception as e:
-            logger.error("Could not fetch source message: %s", e)
+        # The message, or None if it no longer exists (Telethon returns None,
+        # or MessageEmpty, for a deleted message): only that is a permanent
+        # failure. Errors (no connection, flood wait, server errors) are
+        # raised into the normal retry path.
+        message = await self.client.get_messages(
+            record["chat_id"],
+            ids=record["message_id"],
+        )
+
+        if message is None or isinstance(message, MessageEmpty):
             return None
+
+        return message
 
     async def _on_progress(
         self,

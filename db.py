@@ -156,7 +156,9 @@ class Database:
         async with self._path_lock:
             record = await self.get_download(download_id)
 
-            if not record:
+            # Only a finished record goes back in the queue; under the lock,
+            # so of several retries sent at once only the first succeeds.
+            if not record or record["status"] not in TERMINAL:
                 return None
 
             if not await self._owns_path(record):
@@ -175,7 +177,20 @@ class Database:
                     owns_file=0,
                 )
 
-            await self.update_download(download_id, status=STATUS_QUEUED, **fields)
+            placeholders = ", ".join("?" for _ in TERMINAL)
+            columns = "".join(f", {key} = ?" for key in fields)
+            cursor = await self._conn.execute(
+                f"""
+                UPDATE downloads SET status = ?{columns}
+                WHERE id = ? AND status IN ({placeholders})
+                """,
+                (STATUS_QUEUED, *fields.values(), download_id, *TERMINAL),
+            )
+            await self._conn.commit()
+
+            if cursor.rowcount != 1:
+                return None
+
             return await self.get_download(download_id)
 
     async def _active_owner(self, dest_path: str, exclude_id: int | None) -> bool:
@@ -242,6 +257,19 @@ class Database:
             (download_id, download_id, download_id),
         )
         await self.update_download(download_id, **fields)
+
+    async def cancel_if_queued(self, download_id: int, error: str) -> bool:
+        # Conditional, like claim_download: exactly one of a cancel and a
+        # worker's claim wins.
+        cursor = await self._conn.execute(
+            """
+            UPDATE downloads SET status = ?, error = ?, completed_at = ?
+            WHERE id = ? AND status = ?
+            """,
+            (STATUS_CANCELLED, error, _now(), download_id, STATUS_QUEUED),
+        )
+        await self._conn.commit()
+        return cursor.rowcount == 1
 
     async def claim_download(self, download_id: int) -> bool:
         # Atomically moves a queued record to downloading. Exactly one

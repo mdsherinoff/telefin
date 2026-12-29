@@ -487,8 +487,10 @@ def create_app(
             )
 
         # requeue_download moves the record to a fresh name if its old path
-        # now belongs to another record or file, so a retry can't overwrite it.
-        await database.requeue_download(
+        # now belongs to another record or file, so a retry can't overwrite
+        # it. It only requeues a finished record (checked under its lock),
+        # so of several retries sent at once only one gets through.
+        requeued = await database.requeue_download(
             download_id,
             error=None,
             downloaded=0,
@@ -498,6 +500,10 @@ def create_app(
             import_status=None,
             priority=0,
         )
+
+        if not requeued:
+            raise HTTPException(status_code=409, detail="Already queued")
+
         await queue.enqueue(Job(download_id, None))
 
         return {"ok": True}
@@ -512,12 +518,14 @@ def create_app(
         if not record:
             raise HTTPException(status_code=404, detail="Not found")
 
-        if record["status"] == db.STATUS_QUEUED:
-            cancelled = await queue.cancel_queued(download_id)
-            if not cancelled:
-                raise HTTPException(status_code=409, detail="No longer queued")
-        elif record["status"] == db.STATUS_DOWNLOADING:
-            queue.cancel(download_id)
+        if record["status"] in (db.STATUS_QUEUED, db.STATUS_DOWNLOADING):
+            # cancel_queued falls through to the running download if a
+            # worker claimed it meanwhile. Too late only once the finished
+            # file is being moved into place.
+            if not await queue.cancel_queued(download_id):
+                raise HTTPException(
+                    status_code=409, detail="Too late to cancel this download",
+                )
         else:
             raise HTTPException(
                 status_code=409,

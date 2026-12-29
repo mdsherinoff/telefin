@@ -31,9 +31,15 @@ SCRIPT = textwrap.dedent('''
     from tests.factories import make_config
     from worker import DownloadQueue
 
+    HOLD = {hold!r}  # message ids whose download only ends on disconnect
+
     class FakeClient:
+        # Like Telethon: once disconnected, every request raises.
         def __init__(self):
             self.done = asyncio.Event()
+        def _check(self):
+            if self.done.is_set():
+                raise ConnectionError("Cannot send requests while disconnected")
         async def start(self):
             pass
         async def run_until_disconnected(self):
@@ -41,8 +47,14 @@ SCRIPT = textwrap.dedent('''
         async def disconnect(self):
             self.done.set()
         async def get_messages(self, chat_id, ids):
+            self._check()
             return SimpleNamespace(id=ids)
         async def download_media(self, message, file, progress_callback=None):
+            self._check()
+            open(file, "w").write("partial")
+            if message.id in HOLD:
+                await self.done.wait()
+                self._check()
             open(file, "w").write("data")
             return file
 
@@ -86,26 +98,53 @@ def _wait_for(check, timeout: float) -> None:
     raise AssertionError("timed out")
 
 
-def _queued_record(db_path: str, download_dir: str) -> int:
+def _queued_records(db_path: str, download_dir: str, count: int = 1) -> list[int]:
     async def create():
         database = Database(db_path)
         await database.connect()
-        record, _ = await database.add_forward(
-            download_dir=download_dir, safe_filename="resumed.mkv", size=4,
-            media_type="movie", filename="resumed.mkv", sender_id=1,
-            chat_id=1, message_id=7,
-        )
+        ids = []
+        for n in range(1, count + 1):
+            record, _ = await database.add_forward(
+                download_dir=download_dir, safe_filename=f"file{n}.mkv", size=n,
+                media_type="movie", filename=f"file{n}.mkv", sender_id=1,
+                chat_id=1, message_id=n,
+            )
+            ids.append(record["id"])
         await database.close()
-        return record["id"]
+        return ids
 
     return asyncio.run(create())
 
 
-def _status(db_path: str, download_id: int) -> str:
+def _rows(db_path: str) -> dict[int, tuple]:
     with sqlite3.connect(db_path) as conn:
-        return conn.execute(
-            "SELECT status FROM downloads WHERE id = ?", (download_id,)
-        ).fetchone()[0]
+        return {
+            row[0]: row[1:]
+            for row in conn.execute("SELECT id, status, error FROM downloads")
+        }
+
+
+def _status(db_path: str, download_id: int) -> str:
+    return _rows(db_path)[download_id][0]
+
+
+def _start(tmp_path, port, db_path, download_dir, hold=()):
+    script = tmp_path / "run_main.py"
+    script.write_text(SCRIPT.format(
+        root=str(ROOT), db=db_path, dl=download_dir, port=port, hold=set(hold),
+    ))
+    env = {k: v for k, v in os.environ.items() if k != "TELEFIN_DOCKER"}
+    proc = subprocess.Popen(
+        [sys.executable, str(script)], cwd=tmp_path, env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    _wait_for(
+        lambda: proc.poll() is not None or urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/api/health", timeout=1
+        ).status == 200,
+        timeout=30,
+    )
+    return proc
 
 
 def test_sigterm_with_open_dashboard_shuts_down_cleanly(tmp_path):
@@ -113,23 +152,10 @@ def test_sigterm_with_open_dashboard_shuts_down_cleanly(tmp_path):
     db_path = str(tmp_path / "t.db")
     download_dir = str(tmp_path / "dl")
     os.makedirs(download_dir)
-    download_id = _queued_record(db_path, download_dir)
-
-    script = tmp_path / "run_main.py"
-    script.write_text(SCRIPT.format(root=str(ROOT), db=db_path, dl=download_dir, port=port))
-    env = {k: v for k, v in os.environ.items() if k != "TELEFIN_DOCKER"}
-    proc = subprocess.Popen(
-        [sys.executable, str(script)], cwd=tmp_path, env=env,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-    )
+    [download_id] = _queued_records(db_path, download_dir)
+    proc = _start(tmp_path, port, db_path, download_dir)
 
     try:
-        _wait_for(
-            lambda: urllib.request.urlopen(
-                f"http://127.0.0.1:{port}/api/health", timeout=1
-            ).status == 200,
-            timeout=30,
-        )
         # The file left queued by the "previous run" is resumed.
         _wait_for(lambda: _status(db_path, download_id) == "completed", timeout=10)
 
@@ -146,3 +172,42 @@ def test_sigterm_with_open_dashboard_shuts_down_cleanly(tmp_path):
     assert "MARK database closed" in output
     assert "MARK exited" in output
     assert "Resumed 1 queued download(s)" in output
+
+
+def test_shutdown_keeps_queued_files_queued(tmp_path):
+    # One file downloading, five waiting behind it (one worker). A normal
+    # shutdown must leave the five queued for the next start, and the
+    # in-flight one must not turn into a retry or a failure of the others.
+    port = _free_port()
+    db_path = str(tmp_path / "t.db")
+    download_dir = str(tmp_path / "dl")
+    os.makedirs(download_dir)
+    ids = _queued_records(db_path, download_dir, count=6)
+    proc = _start(tmp_path, port, db_path, download_dir, hold={1})
+
+    try:
+        _wait_for(lambda: _status(db_path, ids[0]) == "downloading", timeout=10)
+        proc.send_signal(signal.SIGTERM)
+        output, _ = proc.communicate(timeout=20)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+
+    assert proc.returncode == 0, output
+    rows = _rows(db_path)
+    assert all(rows[i] == ("queued", None) for i in ids[1:]), rows
+    assert rows[ids[0]] == ("downloading", None), rows
+    assert not [f for f in os.listdir(download_dir) if f.endswith(".part")]
+
+    # What the next start does with them (see README "Crash-safe").
+    async def restart():
+        database = Database(db_path)
+        await database.connect()
+        result = await database.recover_after_restart()
+        await database.close()
+        return result
+
+    result = asyncio.run(restart())
+    assert [r["id"] for r in result["queued"]] == ids[1:]
+    assert _status(db_path, ids[0]) == "failed"

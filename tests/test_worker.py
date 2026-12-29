@@ -31,6 +31,13 @@ class FakeDatabase:
         if download_id in self._rows:
             self._rows[download_id].update(fields)
 
+    async def cancel_if_queued(self, download_id: int, error: str) -> bool:
+        row = self._rows.get(download_id)
+        if not row or row["status"] != db.STATUS_QUEUED:
+            return False
+        row.update(status=db.STATUS_CANCELLED, error=error)
+        return True
+
     async def list_downloads(self, status: str | None = None, **_ignored) -> list[dict]:
         rows = self._rows.values()
         if status is not None:
@@ -76,10 +83,17 @@ class TestCancelQueued:
 class TestCancelSignal:
     def test_marks_download_id_for_in_flight_cancellation(self):
         queue, _ = make_queue()
+        queue._running.add(42)
 
-        queue.cancel(42)
-
+        assert queue.cancel(42) is True
         assert 42 in queue._cancel_requested
+
+    def test_ignores_a_download_no_worker_is_running(self):
+        # Otherwise the stale request would cancel a later retry at once.
+        queue, _ = make_queue()
+
+        assert queue.cancel(42) is False
+        assert 42 not in queue._cancel_requested
 
 
 class TestRenotify:

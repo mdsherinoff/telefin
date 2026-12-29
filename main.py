@@ -134,6 +134,10 @@ async def run() -> None:
         logger.info("Shutting down...")
         if server is not None:
             server.should_exit = True
+        # Stop the workers and pending retries first: once the client is
+        # disconnected every Telegram call fails, which would otherwise
+        # turn each remaining queued file into a failure or retry.
+        await queue.stop()
         await client.disconnect()
 
     loop = asyncio.get_running_loop()

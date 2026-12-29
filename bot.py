@@ -60,10 +60,10 @@ def register_handlers(
         extension = Path(filename).suffix.lower()
 
         if extension not in config.allowed_extensions:
-            await event.reply(
+            await _reply(
+                event,
                 f"Unsupported file type: `{extension}`\n\n"
                 f"Allowed: {', '.join(sorted(config.allowed_extensions))}",
-                parse_mode="md",
             )
             return
 
@@ -91,20 +91,27 @@ def register_handlers(
                 if duplicate["status"] == db.STATUS_COMPLETED
                 else "is already in the queue"
             )
-            await event.reply(
-                f"↩`{filename}` {state}, skipping.",
-                parse_mode="md",
-            )
+            await _reply(event, f"↩`{filename}` {state}, skipping.")
             return
 
-        status = await event.reply(
-            f"Queued `{filename}`",
-            parse_mode="md",
-        )
-
+        # The record is queued either way: without a status message (the
+        # reply failed) the job just runs without editing one. Skipping the
+        # enqueue would leave the record stuck as "queued" until a restart.
+        status = await _reply(event, f"Queued `{filename}`")
         await queue.enqueue(Job(record["id"], status))
 
     logger.info("Handlers registered on chat(s): %s", config.watch_chats)
+
+async def _reply(event, text: str):
+    # A reply can fail (flood wait, no permission to post in the watched
+    # chat); that must never stop the file being handled. Returns the sent
+    # message, or None.
+    try:
+        return await event.reply(text, parse_mode="md")
+    except Exception as e:
+        logger.warning("Could not reply in chat %s: %s", event.chat_id, e)
+        return None
+
 
 def _document_size(message) -> int:
     media = message.media

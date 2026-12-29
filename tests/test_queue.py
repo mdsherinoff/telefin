@@ -20,8 +20,15 @@ class FakeTelegram:
         self.fail: dict[int, int] = {}
         self.hold: dict[int, asyncio.Event] = {}
         self.calls: list[int] = []
+        self.lookup_fail: dict[int, int] = {}  # next n lookups raise
+        self.missing: set[int] = set()         # deleted messages
 
     async def get_messages(self, chat_id, ids):
+        if self.lookup_fail.get(ids):
+            self.lookup_fail[ids] -= 1
+            raise ConnectionError("Cannot send requests while disconnected")
+        if ids in self.missing:
+            return None
         return SimpleNamespace(id=ids)
 
     async def download_media(self, message, file, progress_callback=None):
@@ -214,12 +221,60 @@ class TestProcess:
             async with Harness(tmp_path) as h:
                 h.queue.start()
                 a = await h.add("a.mkv", 1)
-                h.queue.cancel(a)
+                h.telegram.hold[1] = asyncio.Event()
                 await h.queue.enqueue(Job(a))
+                await until(lambda: h.telegram.calls)
+
+                assert await h.queue.cancel_queued(a)  # falls through to in-flight
+                h.telegram.hold[1].set()  # finishes after the last progress tick
                 await h.wait_status(a, db.STATUS_CANCELLED)
                 return os.listdir(h.dir)
 
         assert asyncio.run(scenario()) == []
+
+    def test_cancel_then_network_error_ends_cancelled(self, tmp_path):
+        async def scenario():
+            async with Harness(tmp_path) as h:
+                h.queue.start()
+                a = await h.add("a.mkv", 1)
+                h.telegram.hold[1] = asyncio.Event()
+                h.telegram.fail[1] = 1
+                await h.queue.enqueue(Job(a))
+                await until(lambda: h.telegram.calls)
+
+                assert h.queue.cancel(a)
+                h.telegram.hold[1].set()  # then the connection drops
+                await h.wait_status(a, db.STATUS_CANCELLED)
+                await settle()
+                return h.queue._delayed, h.telegram.calls
+
+        delayed, calls = asyncio.run(scenario())
+        assert delayed == {}
+        assert calls == [1]
+
+    def test_cancel_racing_a_claim_is_honoured(self, tmp_path):
+        # Whichever of cancel and the worker's claim wins, the download
+        # must not complete once the cancel was accepted.
+        async def scenario():
+            outcomes = []
+            async with Harness(tmp_path) as h:
+                h.queue.start()
+                for n in range(1, 21):
+                    a = await h.add(f"{n}.mkv", n)
+                    await h.queue.enqueue(Job(a))
+                    for _ in range(n % 4):
+                        await asyncio.sleep(0)
+                    accepted = await h.queue.cancel_queued(a)
+                    outcomes.append((a, accepted))
+                for a, _ in outcomes:
+                    async def settled(a=a):
+                        return await h.status(a) in (db.STATUS_CANCELLED, db.STATUS_COMPLETED)
+                    await until(settled)
+                return [(accepted, await h.status(a)) for a, accepted in outcomes]
+
+        results = asyncio.run(scenario())
+        assert all(status == db.STATUS_CANCELLED for accepted, status in results if accepted)
+        assert any(accepted for accepted, _ in results)
 
     def test_error_then_retry_succeeds(self, tmp_path):
         async def scenario():
@@ -232,6 +287,34 @@ class TestProcess:
                 return h.telegram.calls
 
         assert asyncio.run(scenario()) == [1, 1]
+
+
+class TestSourceMessage:
+    def test_connection_error_is_retried_not_failed(self, tmp_path):
+        async def scenario():
+            async with Harness(tmp_path, retry_backoff_seconds=0) as h:
+                h.queue.start()
+                a = await h.add("a.mkv", 1)
+                h.telegram.lookup_fail[1] = 1
+                await h.queue.enqueue(Job(a))
+                await h.wait_status(a, db.STATUS_COMPLETED)
+                return h.telegram.calls
+
+        assert asyncio.run(scenario()) == [1]
+
+    def test_deleted_message_fails_permanently(self, tmp_path):
+        async def scenario():
+            async with Harness(tmp_path, retry_backoff_seconds=0) as h:
+                h.queue.start()
+                a = await h.add("a.mkv", 1)
+                h.telegram.missing.add(1)
+                await h.queue.enqueue(Job(a))
+                await h.wait_status(a, db.STATUS_FAILED)
+                return await h.db.get_download(a), h.queue._delayed
+
+        record, delayed = asyncio.run(scenario())
+        assert record["error"] == "Source message is no longer available"
+        assert delayed == {}
 
 
 class TestRetryWaits:

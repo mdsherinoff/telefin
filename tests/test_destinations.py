@@ -55,12 +55,14 @@ class FakeQueue:
         self.jobs.append(job)
 
 
-def make_event(message_id: int, filename: str, size: int, content: str = ""):
+def make_event(message_id: int, filename: str, size: int, content: str = "", reply_error=None):
     async def get_sender():
         await asyncio.sleep(0)
         return SimpleNamespace(id=1)
 
     async def reply(*args, **kwargs):
+        if reply_error:
+            raise reply_error
         return FakeReply()
 
     document = SimpleNamespace(
@@ -248,7 +250,70 @@ class TestDuplicatesStillSkipped:
         assert statuses == {1: db.STATUS_QUEUED, 2: db.STATUS_QUEUED}
 
 
+class TestReplyFailures:
+    def test_failed_reply_still_enqueues(self, tmp_path):
+        from telethon.errors import FloodWaitError
+
+        async def scenario():
+            database, config, telegram, queue = await _setup(tmp_path)
+            await telegram.handler(make_event(
+                1, "video.mp4", 100, reply_error=FloodWaitError(request=None, capture=30),
+            ))
+            rows = await database.list_downloads(limit=10)
+            await database.close()
+            return queue.jobs, rows
+
+        jobs, rows = asyncio.run(scenario())
+        assert [(j.download_id, j.status_message) for j in jobs] == [(rows[0]["id"], None)]
+
+    def test_failed_reply_on_skip_or_reject_does_not_raise(self, tmp_path):
+        async def scenario():
+            database, config, telegram, queue = await _setup(tmp_path)
+            err = PermissionError("ChatWriteForbidden")
+            await telegram.handler(make_event(1, "video.mp4", 100, reply_error=err))
+            await telegram.handler(make_event(2, "video.mp4", 100, reply_error=err))
+            await telegram.handler(make_event(3, "notes.txt", 5, reply_error=err))
+            rows = await database.list_downloads(limit=10)
+            await database.close()
+            return sorted(r["status"] for r in rows)
+
+        assert asyncio.run(scenario()) == [db.STATUS_QUEUED, db.STATUS_SKIPPED]
+
+
 # ---- retry -----------------------------------------------------------------
+
+class TestConcurrentRetries:
+    def test_only_one_of_simultaneous_retries_requeues(self, tmp_path):
+        async def scenario():
+            database = Database(str(tmp_path / "test.db"))
+            await database.connect()
+            os.makedirs(tmp_path / "dl", exist_ok=True)
+            row = await _add(database, str(tmp_path / "dl" / "v.mp4"), db.STATUS_FAILED)
+            results = await asyncio.gather(*(
+                database.requeue_download(row["id"], error=None) for _ in range(6)
+            ))
+            await database.close()
+            return results
+
+        results = asyncio.run(scenario())
+        assert sum(r is not None for r in results) == 1
+
+    def test_endpoint_returns_409_when_requeue_loses(self):
+        class FakeDatabase:
+            async def get_download(self, download_id):
+                return {"id": download_id, "status": db.STATUS_FAILED}
+
+            async def requeue_download(self, download_id, **fields):
+                return None  # another retry got there first
+
+        class Queue:
+            async def enqueue(self, job):
+                raise AssertionError("must not enqueue")
+
+        client = TestClient(create_app(make_config(), FakeDatabase(), EventBus(), Queue()))
+
+        assert client.post("/api/downloads/1/retry").status_code == 409
+
 
 class TestRequeue:
     def _requeue(self, tmp_path, build):
