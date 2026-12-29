@@ -1,6 +1,10 @@
+import asyncio
 import logging
+import os
 from datetime import datetime, timedelta, timezone
 import aiosqlite
+
+from utils.telegram_helpers import sanitize_filename
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +55,10 @@ class Database:
     def __init__(self, path: str) -> None:
         self.path = path
         self._conn: aiosqlite.Connection | None = None
+        # Held from choosing a destination path until the row that owns it
+        # is written, so two files forwarded together (whose handlers
+        # interleave at every await) can't both pick the same free name.
+        self._path_lock = asyncio.Lock()
 
     async def connect(self) -> None:
         self._conn = await aiosqlite.connect(self.path)
@@ -110,6 +118,110 @@ class Database:
         await self._conn.commit()
 
         return await self.get_download(cursor.lastrowid)
+
+    async def create_queued_download(self, *, download_dir: str, safe_filename: str, **fields) -> dict:
+        # Like create_download, but picks a destination in download_dir that
+        # no other queued/downloading/importing record and no file on disk
+        # already uses, and inserts the row before anyone else can pick it.
+        async with self._path_lock:
+            dest_path = await self._unique_path(download_dir, safe_filename)
+            return await self.create_download(
+                safe_filename=os.path.basename(dest_path),
+                dest_path=dest_path,
+                **fields,
+            )
+
+    async def requeue_download(self, download_id: int, **fields) -> dict | None:
+        # Puts a finished record back in the queue (the dashboard's Retry).
+        # Its old path may have been taken since it ran -- by a newer record
+        # or a file that landed there -- so keep it only if this record
+        # still owns it, otherwise move it to a fresh unique name.
+        async with self._path_lock:
+            record = await self.get_download(download_id)
+
+            if not record:
+                return None
+
+            if not await self._owns_path(record):
+                # Start again from the original name, so a retried
+                # "video (1).mp4" becomes "video (2).mp4" rather than
+                # "video (1) (1).mp4".
+                directory = os.path.dirname(record["dest_path"] or "") or "."
+                dest_path = await self._unique_path(
+                    directory,
+                    sanitize_filename(os.path.basename(record["filename"])),
+                    exclude_id=download_id,
+                )
+                fields.update(
+                    dest_path=dest_path,
+                    safe_filename=os.path.basename(dest_path),
+                )
+
+            await self.update_download(download_id, status=STATUS_QUEUED, **fields)
+            return await self.get_download(download_id)
+
+    async def _active_owner(self, dest_path: str, exclude_id: int | None) -> bool:
+        placeholders = ", ".join("?" for _ in NON_TERMINAL)
+        cursor = await self._conn.execute(
+            f"""
+            SELECT 1 FROM downloads
+            WHERE dest_path = ? AND status IN ({placeholders}) AND id != ?
+            LIMIT 1
+            """,
+            (dest_path, *NON_TERMINAL, exclude_id if exclude_id is not None else -1),
+        )
+        return await cursor.fetchone() is not None
+
+    async def _path_taken(self, dest_path: str, exclude_id: int | None = None) -> bool:
+        # Taken if a file or partial download is on disk there, or another
+        # in-flight record will write there.
+        return (
+            os.path.exists(dest_path)
+            or os.path.exists(dest_path + ".part")
+            or await self._active_owner(dest_path, exclude_id)
+        )
+
+    async def _unique_path(
+        self, directory: str, safe_filename: str, exclude_id: int | None = None,
+    ) -> str:
+        stem, ext = os.path.splitext(safe_filename)
+        candidate = os.path.join(directory, safe_filename)
+        counter = 1
+
+        while await self._path_taken(candidate, exclude_id):
+            candidate = os.path.join(directory, f"{stem} ({counter}){ext}")
+            counter += 1
+
+        return candidate
+
+    async def _owns_path(self, record: dict) -> bool:
+        dest_path = record["dest_path"]
+
+        if not dest_path:
+            return False
+
+        if await self._active_owner(dest_path, record["id"]):
+            return False
+
+        if os.path.exists(dest_path + ".part"):
+            return False
+
+        if not os.path.exists(dest_path):
+            return True
+
+        # A file is already there. It is this record's own only if this is
+        # the newest completed record for the path (an older record whose
+        # file was imported away may share the path with a newer one).
+        cursor = await self._conn.execute(
+            """
+            SELECT id FROM downloads
+            WHERE dest_path = ? AND status = ?
+            ORDER BY id DESC LIMIT 1
+            """,
+            (dest_path, STATUS_COMPLETED),
+        )
+        row = await cursor.fetchone()
+        return row is not None and row["id"] == record["id"]
 
     async def update_download(self, download_id: int, **fields) -> None:
         if not fields:

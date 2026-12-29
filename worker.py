@@ -481,11 +481,16 @@ class DownloadQueue:
         tmp_path = dest_path + ".part"
 
         try:
-            await self.client.download_media(
+            downloaded = await self.client.download_media(
                 message,
                 file=tmp_path,
                 progress_callback=on_progress,
             )
+            # Telethon returns the path it actually wrote. Paths are unique
+            # per record (see Database.create_queued_download), so this is
+            # tmp_path; if it ever isn't, move the file that was written.
+            if isinstance(downloaded, str) and downloaded != tmp_path:
+                tmp_path = downloaded
             os.replace(tmp_path, dest_path)
         except BaseException:
             if os.path.exists(tmp_path):

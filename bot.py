@@ -93,11 +93,14 @@ def register_handlers(
             )
             return
 
-        record = await database.create_download(
+        # dest_path above only looked at the disk. The real destination is
+        # chosen and the row written in one step, since another file
+        # forwarded at the same moment may sanitize to the same name.
+        record = await database.create_queued_download(
+            download_dir=download_dir,
             filename=filename,
             safe_filename=safe_name,
             media_type=media_type,
-            dest_path=dest_path,
             sender_id=sender.id,
             chat_id=event.chat_id,
             message_id=event.message.id,

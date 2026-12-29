@@ -399,9 +399,10 @@ def create_app(
         if record["status"] == db.STATUS_DOWNLOADING:
             raise HTTPException(status_code=409, detail="Already downloading")
 
-        await database.update_download(
+        # requeue_download moves the record to a fresh name if its old path
+        # now belongs to another record or file, so a retry can't overwrite it.
+        await database.requeue_download(
             download_id,
-            status=db.STATUS_QUEUED,
             error=None,
             downloaded=0,
             arr_result=None,
