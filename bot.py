@@ -9,7 +9,7 @@ from worker import DownloadQueue, Job
 from utils.telegram_helpers import (
     detect_media_type,
     is_allowed_user,
-    safe_destination,
+    sanitize_filename,
 )
 
 logger = logging.getLogger(__name__)
@@ -69,43 +69,33 @@ def register_handlers(
 
         media_type = detect_media_type(filename)
         download_dir = config.download_dir_for(media_type)
-        safe_name, dest_path = safe_destination(download_dir, filename)
         size = _document_size(event.message)
 
-        # Skip duplicates
-        duplicate = await database.find_completed_duplicate(safe_name, size, media_type)
-
-        if duplicate:
-            await database.create_download(
-                filename=filename,
-                safe_filename=safe_name,
-                media_type=media_type,
-                dest_path=dest_path,
-                sender_id=sender.id,
-                chat_id=event.chat_id,
-                message_id=event.message.id,
-                status=db.STATUS_SKIPPED,
-                size=size,
-            )
-            await event.reply(
-                f"↩`{filename}` was already downloaded, skipping.",
-                parse_mode="md",
-            )
-            return
-
-        # dest_path above only looked at the disk. The real destination is
-        # chosen and the row written in one step, since another file
-        # forwarded at the same moment may sanitize to the same name.
-        record = await database.create_queued_download(
+        # Duplicate check, destination choice and insert happen in one
+        # step: another file forwarded at the same moment may share the
+        # name (see Database.add_forward).
+        record, duplicate = await database.add_forward(
             download_dir=download_dir,
-            filename=filename,
-            safe_filename=safe_name,
+            safe_filename=sanitize_filename(Path(filename).name),
+            size=size,
             media_type=media_type,
+            filename=filename,
             sender_id=sender.id,
             chat_id=event.chat_id,
             message_id=event.message.id,
-            size=size,
         )
+
+        if duplicate:
+            state = (
+                "was already downloaded"
+                if duplicate["status"] == db.STATUS_COMPLETED
+                else "is already in the queue"
+            )
+            await event.reply(
+                f"↩`{filename}` {state}, skipping.",
+                parse_mode="md",
+            )
+            return
 
         status = await event.reply(
             f"Queued `{filename}`",

@@ -155,38 +155,43 @@ class TestRenotifyPending:
 
 class TestFloodWaitRetry:
     def test_requeues_without_burning_a_retry_attempt(self):
-        queue, fake_db = make_queue()
-        record = fake_db.add(status=db.STATUS_DOWNLOADING, filename="movie.mkv")
-        job = Job(record["id"], status_message=None, attempt=1)
-        error = FloodWaitError(request=None, capture=1)
+        async def scenario():
+            queue, fake_db = make_queue()
+            record = fake_db.add(status=db.STATUS_DOWNLOADING, filename="movie.mkv")
+            job = Job(record["id"], status_message=None, attempt=1)
+            error = FloodWaitError(request=None, capture=1)
 
-        asyncio.run(queue._retry_after_flood_wait(job, error))
+            await queue._retry_after_flood_wait(job, error)
 
-        assert fake_db._rows[record["id"]]["status"] == db.STATUS_QUEUED
-        _, _, requeued = queue._queue.get_nowait()
-        assert requeued.download_id == record["id"]
-        assert requeued.attempt == 1  # unchanged -- flood-wait isn't a failure
+            # The wait runs as its own task, not in the worker.
+            _, delayed = queue._delayed[record["id"]]
+            status = fake_db._rows[record["id"]]["status"]
+            await queue.stop()
+            return status, delayed
+
+        status, delayed = asyncio.run(scenario())
+        assert status == db.STATUS_QUEUED
+        assert delayed.attempt == 1  # unchanged -- flood-wait isn't a failure
 
 
 class TestPauseAndPromote:
     def test_promoted_job_runs_before_earlier_ones(self):
         async def scenario():
             queue, fake_db = make_queue()
-            fake_db.promote_calls = []
-
             async def promote_download(download_id):
-                fake_db.promote_calls.append(download_id)
+                top = max(r.get("priority", 0) for r in fake_db._rows.values())
+                fake_db._rows[download_id]["priority"] = top + 1
 
             fake_db.promote_download = promote_download
-            first = fake_db.add(status=db.STATUS_QUEUED, filename="a.mkv")
-            second = fake_db.add(status=db.STATUS_QUEUED, filename="b.mkv")
+            first = fake_db.add(status=db.STATUS_QUEUED, filename="a.mkv", priority=0)
+            second = fake_db.add(status=db.STATUS_QUEUED, filename="b.mkv", priority=0)
             await queue.enqueue(Job(first["id"]))
             await queue.enqueue(Job(second["id"]))
 
             assert await queue.promote(second["id"])
 
-            _, _, job = await queue._queue.get()
-            return job.download_id, second["id"]
+            _, _, download_id = await queue._queue.get()
+            return download_id, second["id"]
 
         got, expected = asyncio.run(scenario())
         assert got == expected
@@ -232,7 +237,7 @@ class TestThrottle:
 
 
 class TestCheckImports:
-    def test_marks_imported_when_file_gone_and_pending_when_present(self, tmp_path):
+    def test_marks_moved_when_file_gone_and_pending_when_present(self, tmp_path):
         async def scenario():
             queue, fake_db = make_queue()
             present = tmp_path / "here.mkv"
@@ -250,5 +255,5 @@ class TestCheckImports:
                     await fake_db.get_download(here["id"]))
 
         gone, here = asyncio.run(scenario())
-        assert gone["import_status"] == "imported"
+        assert gone["import_status"] == db.IMPORT_MOVED
         assert here["import_status"] == "pending"

@@ -396,8 +396,13 @@ def create_app(
         if not record:
             raise HTTPException(status_code=404, detail="Not found")
 
-        if record["status"] == db.STATUS_DOWNLOADING:
-            raise HTTPException(status_code=409, detail="Already downloading")
+        if record["status"] in db.NON_TERMINAL:
+            # Still queued (perhaps waiting out a retry delay), downloading
+            # or importing: queueing it again would run it twice.
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot retry a {record['status']} download",
+            )
 
         # requeue_download moves the record to a fresh name if its old path
         # now belongs to another record or file, so a retry can't overwrite it.
@@ -408,6 +413,8 @@ def create_app(
             arr_result=None,
             started_at=None,
             completed_at=None,
+            import_status=None,
+            priority=0,
         )
         await queue.enqueue(Job(download_id, None))
 
@@ -559,8 +566,12 @@ def create_app(
             # abort on its next progress tick (it cleans up its own .part
             # file when it does).
             queue.cancel(download_id)
+        else:
+            queue.forget(download_id)
 
-        if delete_file and record.get("dest_path"):
+        # Only a file this record wrote: the same path may hold another
+        # record's download (a skipped duplicate, or a retry that reused it).
+        if delete_file and record.get("dest_path") and record.get("owns_file"):
             _remove_file(record["dest_path"])
 
         return {"ok": True}

@@ -23,15 +23,15 @@ So, this project uses a **userbot**; a script that logs into your personal Teleg
 - **Settings page in the dashboard** — reconfigure Sonarr/Radarr, watch chat, download directories, retry/notify/retention tuning and more without SSH-ing in to edit `.env` by hand
 - **Separate movie/TV download directories** (optional) — point each at a different drive/mount so imports are an instant same-disk rename instead of a slow cross-disk copy
 - **SQLite history** — every download is recorded; survives restarts
-- **Duplicate detection** — a file you already downloaded is skipped (aware of movies vs. TV, so same-named files of different types never collide)
-- **Crash-safe** — downloads interrupted by a restart are marked failed and can be retried from the dashboard; orphaned partial downloads are swept on startup
+- **Duplicate detection** — a file you already downloaded (or that is already in the queue) is skipped, matched on name and size and aware of movies vs. TV; different files that share a name both download, side by side as `name.mp4` and `name (1).mp4`
+- **Crash-safe** — after a restart, queued files resume in order; a download that was mid-transfer is marked failed and can be retried from the dashboard; one that had finished but not yet been handed to Sonarr/Radarr is marked completed; orphaned partial downloads are swept on startup
 - **Automatic retry** with backoff on transient failures, including Telegram rate-limit (flood-wait) handling
 - **Periodic re-notify** — if Sonarr/Radarr didn't pick up a completed download (e.g. it wasn't requested through Seerr/Overseerr), TeleFin automatically re-announces it on an interval, plus a manual "notify" button per item
 - **Optional history retention** — auto-delete old completed/failed records after N days
 - **Per-drive disk space** shown right in the dashboard sidebar
 - **Pause / resume and priority** — pause the queue from the dashboard, or move a queued item to the top
 - **Download window and speed limit** — only start downloads during set hours (e.g. overnight) and cap bandwidth per download
-- **Import status** — completed downloads show *Imported* or *Awaiting import*, confirmed against Sonarr/Radarr's history
+- **Import status** — completed downloads show *Imported* or *Awaiting import*, confirmed against Sonarr/Radarr's history (or inferred from the file leaving the download folder, which is re-checked if the file reappears, e.g. after a drive is remounted)
 - **Login page** — set `WEB_USERNAME`/`WEB_PASSWORD` for a Sonarr-style sign-in with a session cookie, Sign out button and lockout after repeated failed attempts
 - **Updates page** (System → Updates) — current version, release notes and an update badge; one-click install for git/systemd installs, copy-paste command for Docker
 - Restricts downloads to allowed Telegram user IDs

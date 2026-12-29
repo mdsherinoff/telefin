@@ -9,7 +9,7 @@ from db import Database
 from events import EventBus
 from utils.telegram_helpers import cleanup_orphaned_partials, ensure_directory, setup_logging
 from webapp import create_app
-from worker import DownloadQueue
+from worker import DownloadQueue, Job
 
 logger = logging.getLogger(__name__)
 
@@ -36,9 +36,14 @@ async def run() -> None:
     database = Database(config.db_path)
     await database.connect()
 
-    interrupted = await database.reset_interrupted()
-    if interrupted:
-        logger.info("Reset %d interrupted download(s) to failed", len(interrupted))
+    recovered = await database.recover_after_restart()
+    if recovered["failed"]:
+        logger.info("Marked %d interrupted download(s) as failed", recovered["failed"])
+    if recovered["completed"]:
+        logger.info(
+            "%d download(s) had finished before the restart; marked completed",
+            recovered["completed"],
+        )
 
     bus = EventBus()
 
@@ -48,6 +53,12 @@ async def run() -> None:
 
     queue = DownloadQueue(client, database, bus, config)
     queue.start()
+
+    # Files still queued at shutdown pick up where they left off, in order.
+    for record in recovered["queued"]:
+        await queue.enqueue(Job(record["id"]), record["priority"])
+    if recovered["queued"]:
+        logger.info("Resumed %d queued download(s)", len(recovered["queued"]))
 
     register_handlers(client, config, database, queue)
 

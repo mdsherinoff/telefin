@@ -357,9 +357,16 @@ function renderRow(item) {
 
 function importTag(item) {
   if (item.status !== "completed" || !item.import_status) return "";
-  return item.import_status === "imported"
-    ? ` <span class="tag tag-imported" title="Sonarr/Radarr imported this file">Imported</span>`
-    : ` <span class="tag tag-pending" title="Waiting for Sonarr/Radarr to import this file">Awaiting import</span>`;
+  // "moved" is inferred from the file leaving the download folder (it
+  // flips back if the file reappears, e.g. a drive was remounted);
+  // "imported" is confirmed by Sonarr/Radarr's history.
+  if (item.import_status === "imported") {
+    return ` <span class="tag tag-imported" title="Sonarr/Radarr imported this file">Imported</span>`;
+  }
+  if (item.import_status === "moved") {
+    return ` <span class="tag tag-imported" title="The file has left the download folder (most likely imported)">Imported</span>`;
+  }
+  return ` <span class="tag tag-pending" title="Waiting for Sonarr/Radarr to import this file">Awaiting import</span>`;
 }
 
 function statusTitle(item) {

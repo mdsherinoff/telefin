@@ -24,7 +24,7 @@ class TestFindCompletedDuplicate:
                 dest_path="/movies/movie.mkv", sender_id=1, chat_id=1, message_id=1,
                 status=db.STATUS_COMPLETED, size=1000,
             )
-            result = await database.find_completed_duplicate("movie.mkv", 1000, "movie")
+            result = await database.find_duplicate("movie.mkv", 1000, "movie")
             await database.close()
             return result
 
@@ -43,7 +43,7 @@ class TestFindCompletedDuplicate:
                 dest_path="/movies/sample.mkv", sender_id=1, chat_id=1, message_id=1,
                 status=db.STATUS_COMPLETED, size=500,
             )
-            result = await database.find_completed_duplicate("sample.mkv", 500, "tv")
+            result = await database.find_duplicate("sample.mkv", 500, "tv")
             await database.close()
             return result
 
@@ -58,7 +58,7 @@ class TestFindCompletedDuplicate:
                 dest_path="/movies/movie.mkv", sender_id=1, chat_id=1, message_id=1,
                 status=db.STATUS_COMPLETED, size=1000,
             )
-            result = await database.find_completed_duplicate("movie.mkv", 2000, "movie")
+            result = await database.find_duplicate("movie.mkv", 2000, "movie")
             await database.close()
             return result
 
@@ -182,3 +182,42 @@ class TestPriorityAndMigration:
 
         cols = asyncio.run(scenario())
         assert {"priority", "import_status"} <= cols
+
+
+class TestOwnershipMigration:
+    def test_upgrade_only_claims_unambiguous_files(self, tmp_path):
+        # A database from before owns_file existed: a completed download
+        # alone on its path owns its file; two records that shared a path
+        # (an old retry may have rewritten it) are left unowned.
+        import sqlite3
+        path = str(tmp_path / "old.db")
+        conn = sqlite3.connect(path)
+        conn.execute("CREATE TABLE downloads (id INTEGER PRIMARY KEY, filename TEXT NOT NULL, "
+                     "safe_filename TEXT NOT NULL, size INTEGER NOT NULL DEFAULT 0, "
+                     "downloaded INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'queued', "
+                     "media_type TEXT NOT NULL DEFAULT 'unknown', dest_path TEXT, error TEXT, "
+                     "arr_result TEXT, sender_id INTEGER, chat_id INTEGER, message_id INTEGER, "
+                     "created_at TEXT NOT NULL, started_at TEXT, completed_at TEXT, "
+                     "priority INTEGER NOT NULL DEFAULT 0, import_status TEXT)")
+        for dest, status in (("/a.mkv", "completed"), ("/b.mkv", "completed"),
+                             ("/b.mkv", "completed"), ("/c.mkv", "failed")):
+            conn.execute("INSERT INTO downloads (filename, safe_filename, status, dest_path, "
+                         "created_at) VALUES ('x', 'x', ?, ?, '2024-01-01')", (status, dest))
+        conn.commit()
+        conn.close()
+
+        async def scenario():
+            database = Database(path)
+            await database.connect()
+            cursor = await database._conn.execute("SELECT dest_path, owns_file FROM downloads ORDER BY id")
+            rows = [tuple(r) for r in await cursor.fetchall()]
+            await database.close()
+            # Connecting again must not re-run the backfill.
+            database = Database(path)
+            await database.connect()
+            await database.close()
+            return rows
+
+        assert asyncio.run(scenario()) == [
+            ("/a.mkv", 1), ("/b.mkv", 0), ("/b.mkv", 0), ("/c.mkv", 0),
+        ]

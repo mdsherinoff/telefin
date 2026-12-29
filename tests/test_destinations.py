@@ -179,6 +179,75 @@ class TestDuplicatesStillSkipped:
         assert rows[0]["status"] == db.STATUS_SKIPPED
 
 
+    def _forward_all(self, tmp_path, setup, forwards):
+        async def scenario():
+            database, config, telegram, queue = await _setup(tmp_path)
+            await setup(database, config)
+            for event in forwards:
+                await telegram.handler(event)
+            rows = await database.list_downloads(limit=50)
+            await database.close()
+            return {r["message_id"]: r["status"] for r in rows}
+
+        return asyncio.run(scenario())
+
+    def test_reforward_while_first_copy_is_on_disk_is_skipped(self, tmp_path):
+        async def setup(database, config):
+            path = os.path.join(config.download_dir, "video.mp4")
+            await _add(database, path, db.STATUS_COMPLETED, size=100)
+            open(path, "w").close()
+
+        statuses = self._forward_all(tmp_path, setup, [make_event(9, "video.mp4", 100)])
+
+        assert statuses[9] == db.STATUS_SKIPPED
+
+    def test_match_includes_records_stored_under_a_suffixed_name(self, tmp_path):
+        async def setup(database, config):
+            first = os.path.join(config.download_dir, "video.mp4")
+            second = os.path.join(config.download_dir, "video (1).mp4")
+            await _add(database, first, db.STATUS_COMPLETED, size=100)
+            await _add(database, second, db.STATUS_COMPLETED, size=200)
+            open(first, "w").close()
+            open(second, "w").close()
+
+        statuses = self._forward_all(tmp_path, setup, [make_event(9, "video.mp4", 200)])
+
+        assert statuses[9] == db.STATUS_SKIPPED
+
+    def test_same_file_twice_while_queued_is_skipped(self, tmp_path):
+        async def setup(database, config):
+            pass
+
+        statuses = self._forward_all(tmp_path, setup, [
+            make_event(1, "video.mp4", 100), make_event(2, "video.mp4", 100),
+        ])
+
+        assert statuses == {1: db.STATUS_QUEUED, 2: db.STATUS_SKIPPED}
+
+    def test_identical_forwards_arriving_together_queue_once(self, tmp_path):
+        async def scenario():
+            database, config, telegram, queue = await _setup(tmp_path)
+            await asyncio.gather(
+                telegram.handler(make_event(1, "video.mp4", 100)),
+                telegram.handler(make_event(2, "video.mp4", 100)),
+            )
+            rows = await database.list_downloads(limit=50)
+            await database.close()
+            return sorted(r["status"] for r in rows)
+
+        assert asyncio.run(scenario()) == [db.STATUS_QUEUED, db.STATUS_SKIPPED]
+
+    def test_different_files_with_same_name_both_download(self, tmp_path):
+        async def setup(database, config):
+            pass
+
+        statuses = self._forward_all(tmp_path, setup, [
+            make_event(1, "video.mp4", 100), make_event(2, "video.mp4", 200),
+        ])
+
+        assert statuses == {1: db.STATUS_QUEUED, 2: db.STATUS_QUEUED}
+
+
 # ---- retry -----------------------------------------------------------------
 
 class TestRequeue:
@@ -230,24 +299,88 @@ class TestRequeue:
 
     def test_completed_record_may_reuse_its_own_file(self, tmp_path):
         async def build(database, path):
-            own = await _add(database, path, db.STATUS_COMPLETED)
+            own = await _add(database, path, db.STATUS_QUEUED)
             open(path, "w").close()
+            await database.mark_file_written(own["id"], status=db.STATUS_COMPLETED)
             return own["id"]
 
         path, record = self._requeue(tmp_path, build)
 
         assert record["dest_path"] == path
 
-    def test_older_completed_record_does_not_own_a_newer_file(self, tmp_path):
+    def test_file_written_by_another_record_is_not_reused(self, tmp_path):
         async def build(database, path):
-            old = await _add(database, path, db.STATUS_COMPLETED)
-            await _add(database, path, db.STATUS_COMPLETED)
+            old = await _add(database, path, db.STATUS_QUEUED)
+            new = await _add(database, path, db.STATUS_QUEUED)
+            await database.mark_file_written(old["id"], status=db.STATUS_COMPLETED)
+            await database.mark_file_written(new["id"], status=db.STATUS_COMPLETED)
             open(path, "w").close()
             return old["id"]
 
         path, record = self._requeue(tmp_path, build)
 
         assert record["dest_path"] != path
+        assert record["owns_file"] == 0
+
+    def test_failed_retry_keeps_ownership_of_earlier_file(self, tmp_path):
+        # Review A2(b): a completed record is retried, the retry fails
+        # (its file from the first run is still there), then retried again.
+        async def build(database, path):
+            own = await _add(database, path, db.STATUS_QUEUED)
+            open(path, "w").close()
+            await database.mark_file_written(own["id"], status=db.STATUS_COMPLETED)
+            await database.requeue_download(own["id"])
+            await database.update_download(own["id"], status=db.STATUS_FAILED)
+            return own["id"]
+
+        path, record = self._requeue(tmp_path, build)
+
+        assert record["dest_path"] == path
+
+    def test_orphaned_partial_does_not_force_a_new_name(self, tmp_path):
+        async def build(database, path):
+            old = await _add(database, path, db.STATUS_FAILED)
+            open(path + ".part", "w").close()
+            return old["id"]
+
+        path, record = self._requeue(tmp_path, build)
+
+        assert record["dest_path"] == path
+
+    def test_retries_take_turns_without_overwriting(self, tmp_path):
+        # Review A1: two completed+imported video.mp4 records (file gone).
+        # Retrying 1 rewrites the file; retrying 2 must not overwrite it.
+        async def scenario():
+            database = Database(str(tmp_path / "test.db"))
+            await database.connect()
+            os.makedirs(tmp_path / "dl", exist_ok=True)
+            path = str(tmp_path / "dl" / "video.mp4")
+            telegram = FakeTelegram()
+            ids = []
+            for n in (1, 2):
+                row = await _add(database, path, db.STATUS_QUEUED)
+                telegram.messages[n] = SimpleNamespace(content=f"file {n}")
+                await database.update_download(row["id"], message_id=n)
+                await database.mark_file_written(row["id"], status=db.STATUS_COMPLETED)
+                ids.append(row["id"])
+
+            worker = DownloadQueue(telegram, database, EventBus(), make_config())
+            await database.requeue_download(ids[0])
+            await worker._process(Job(ids[0]))
+            await database.requeue_download(ids[1])
+            await worker._process(Job(ids[1]))
+
+            rows = [await database.get_download(i) for i in ids]
+            contents = [open(r["dest_path"]).read() for r in rows]
+            await database.close()
+            return path, rows, contents
+
+        path, rows, contents = asyncio.run(scenario())
+
+        assert rows[0]["dest_path"] == path
+        assert rows[1]["dest_path"] != path
+        assert contents == ["file 1", "file 2"]
+        assert [r["owns_file"] for r in rows] == [1, 1]
 
     def test_retry_endpoint_uses_requeue(self, tmp_path):
         # The endpoint must go through requeue_download (not a bare status
@@ -271,6 +404,20 @@ class TestRequeue:
 
         assert res.status_code == 200
         assert calls == [7, ("enqueue", 7)]
+
+    def test_retry_endpoint_refuses_in_flight_records(self):
+        class FakeDatabase:
+            status = None
+
+            async def get_download(self, download_id):
+                return {"id": download_id, "status": self.status}
+
+        database = FakeDatabase()
+        client = TestClient(create_app(make_config(), database, EventBus(), None))
+
+        for status in db.NON_TERMINAL:
+            database.status = status
+            assert client.post("/api/downloads/1/retry").status_code == 409, status
 
 
 def test_startup_cleanup_still_removes_partials(tmp_path):
