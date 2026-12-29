@@ -147,10 +147,22 @@ function formatDate(iso) {
   });
 }
 
+// Escapes for both element text and quoted attribute values. Quotes matter:
+// filenames and settings land inside title="..." and value="...", where a
+// bare " would end the attribute and let the rest of the string add
+// attributes such as onmouseover.
+const HTML_ESCAPES = {
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+};
+
 function escapeHtml(str) {
-  const div = document.createElement("div");
-  div.textContent = str == null ? "" : String(str);
-  return div.innerHTML;
+  return (str == null ? "" : String(str)).replace(/[&<>"']/g, (c) => HTML_ESCAPES[c]);
+}
+
+// Only http(s) links go into an href; anything else (javascript:, data:)
+// becomes "#". escapeHtml still runs on the result for the attribute.
+function safeUrl(url) {
+  return /^https?:\/\//i.test(String(url || "")) ? String(url) : "#";
 }
 
 // filtering / paging
@@ -273,7 +285,7 @@ function renderRow(item) {
   const row = document.createElement("tr");
   row.dataset.id = item.id;
 
-  const statusClass = `status-${item.status}`;
+  const statusClass = `status-${escapeHtml(item.status)}`;
   const icon =
     `<span class="${statusClass}" title="${escapeHtml(statusTitle(item))}">` +
     `${ICONS[item.status] || ""}</span>`;
@@ -488,7 +500,7 @@ function renderSettingsField(field, value) {
 
   if (field.type === "select") {
     const opts = field.options
-      .map((o) => `<option value="${o}" ${o === value ? "selected" : ""}>${o}</option>`)
+      .map((o) => `<option value="${escapeHtml(o)}" ${o === value ? "selected" : ""}>${escapeHtml(o)}</option>`)
       .join("");
     return `
       <div class="field-row">
@@ -680,7 +692,7 @@ function renderUpdates(u) {
   el("update-releases").innerHTML = u.releases.map((r) => `
     <div class="release">
       <div class="release-head">
-        <a href="${escapeHtml(r.url || "#")}" target="_blank" rel="noopener">${escapeHtml(r.version)}</a>
+        <a href="${escapeHtml(safeUrl(r.url))}" target="_blank" rel="noopener">${escapeHtml(r.version)}</a>
         ${r.version === u.current ? `<span class="tag tag-imported">Current</span>` : ""}
         <span class="release-date">${r.date ? formatDate(r.date) : ""}</span>
       </div>
