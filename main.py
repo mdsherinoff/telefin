@@ -1,5 +1,7 @@
 import asyncio
+import contextlib
 import logging
+import signal
 import sys
 import uvicorn
 
@@ -12,6 +14,22 @@ from webapp import create_app
 from worker import DownloadQueue, Job
 
 logger = logging.getLogger(__name__)
+
+# Seconds uvicorn waits for open connections (e.g. a dashboard's WebSocket)
+# to close on shutdown before dropping them.
+GRACEFUL_SHUTDOWN_SECONDS = 5
+
+
+class _Server(uvicorn.Server):
+    # run() handles SIGINT/SIGTERM itself. uvicorn's own handlers re-raise
+    # the signal once the web server has stopped, which kills the process
+    # before the bot disconnects and the queue and database are closed.
+    @contextlib.contextmanager
+    def capture_signals(self):
+        yield
+
+    def install_signal_handlers(self) -> None:  # older uvicorn versions
+        pass
 
 async def run() -> None:
     setup_logging()
@@ -63,16 +81,18 @@ async def run() -> None:
     register_handlers(client, config, database, queue)
 
     tasks = [asyncio.create_task(client.run_until_disconnected())]
+    server = None
 
     if config.web_enabled:
         app = create_app(config, database, bus, queue)
-        server = uvicorn.Server(
+        server = _Server(
             uvicorn.Config(
                 app,
                 host=config.web_host,
                 port=config.web_port,
                 log_level="info",
                 loop="asyncio",
+                timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_SECONDS,
             )
         )
         if config.auth_half_configured():
@@ -107,9 +127,30 @@ async def run() -> None:
         )
         tasks.append(asyncio.create_task(server.serve()))
 
+    stopping = asyncio.Event()
+
+    async def shut_down() -> None:
+        await stopping.wait()
+        logger.info("Shutting down...")
+        if server is not None:
+            server.should_exit = True
+        await client.disconnect()
+
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stopping.set)
+        except (NotImplementedError, RuntimeError):
+            pass  # e.g. Windows: Ctrl+C still raises KeyboardInterrupt
+
+    tasks.append(asyncio.create_task(shut_down()))
+
     try:
         await asyncio.gather(*tasks)
     finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await queue.stop()
         await database.close()
 

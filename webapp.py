@@ -89,6 +89,11 @@ def _settings_values() -> dict[str, str]:
     return values
 
 
+def _consume_result(task: asyncio.Task) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
 class _LockedOut(Exception):
     def __init__(self, wait: int) -> None:
         super().__init__(wait)
@@ -661,15 +666,30 @@ def create_app(
         await websocket.accept()
         subscriber = bus.subscribe()
 
-        try:
+        async def forward_events() -> None:
             while True:
-                event = await subscriber.get()
-                await websocket.send_json(event)
-        except WebSocketDisconnect:
-            pass
-        except Exception:
-            pass
+                await websocket.send_json(await subscriber.get())
+
+        async def watch_for_close() -> None:
+            # Also returns when the server shuts down: uvicorn closes open
+            # WebSockets then, which arrives here as a disconnect.
+            while (await websocket.receive())["type"] != "websocket.disconnect":
+                pass
+
+        tasks = [
+            asyncio.create_task(forward_events()),
+            asyncio.create_task(watch_for_close()),
+        ]
+
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
+            # Not awaited: this may run while the handler itself is being
+            # cancelled. The callback collects a send error from a closed
+            # socket so it isn't logged as never retrieved.
+            for task in tasks:
+                task.add_done_callback(_consume_result)
+                task.cancel()
             bus.unsubscribe(subscriber)
 
     if WEB_DIR.exists():
