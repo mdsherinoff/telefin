@@ -65,9 +65,10 @@ def ensure_directory(path: str) -> Path:
 
 def cleanup_orphaned_partials(dirs: list[str]) -> int:
     # Remove .part files left behind by a crash/restart mid-download. Safe
-    # to do unconditionally at startup: any download still in flight was
-    # just reset to failed (see Database.reset_interrupted), so nothing
-    # will resume from these files -- a retry re-downloads from scratch.
+    # to do unconditionally at startup: a download that was in flight is
+    # marked failed (see Database.recover_after_restart), and queued ones
+    # haven't started, so nothing resumes from these files -- a retry or a
+    # resumed download starts from scratch.
     removed = 0
 
     for directory in dirs:
