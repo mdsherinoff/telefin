@@ -150,9 +150,12 @@ Docker Hub image, run `docker compose pull && docker compose up -d`. (A
 container can't safely replace itself, so Docker installs update this way.)
 Local `build: .` images report their version as `dev` and can't be compared.
 
-On a bare-metal install the Updates page has an **Install** button: it checks
-out the release tag, installs requirements and restarts, rolling back if
-anything fails. It's only offered when `WEB_USERNAME`/`WEB_PASSWORD` are set,
+On a bare-metal install the Updates page has an **Install** button: it
+fast-forwards your branch to the release tag (so a later `git pull` still
+works), installs that release's requirements and restarts, rolling back the
+code and the previous requirements if anything fails. It never discards
+commits: if your branch has commits that aren't in the release, it refuses
+and you update with git instead. It's only offered when `WEB_USERNAME`/`WEB_PASSWORD` are set,
 and it waits until no downloads are active. Set `UPDATE_CHECK=false` to stop
 TeleFin contacting GitHub.
 
@@ -534,6 +537,10 @@ Notes:
   don't require service file changes. (Only replace it if your paths changed.)
 - If `git pull` complains about local changes you made on the server, stash
   them first with `git stash`, pull, then `git stash pop`.
+- If `git pull` says *You are not currently on a branch*, an older version's
+  dashboard update left the checkout on a release tag. Run
+  `git checkout main` first (or just use the dashboard's Install button once,
+  which moves you back onto `main`).
 - Hard-refresh the dashboard afterwards (**Ctrl+Shift+R** / **Cmd+Shift+R**)
   so your browser drops the cached old CSS/JS.
 

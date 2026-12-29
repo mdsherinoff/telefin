@@ -79,6 +79,11 @@ def apply_settings_file(path: Path, environ=os.environ, locked=DOCKER_LOCKED_KEY
         environ[key] = value
 
 
+# The environment as the process received it, before .env or settings.env
+# were loaded into it. The updater restarts with this, so the new process
+# reads those files afresh.
+ORIGINAL_ENVIRON = dict(os.environ)
+
 # Load settings once, at import time. Bare metal: .env fills in whatever the
 # process environment doesn't already set. Docker: the same (nothing, unless
 # someone mounted an .env into /app), then the dashboard's settings file on
