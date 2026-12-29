@@ -2,6 +2,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -333,3 +334,115 @@ class TestDockerStartup:
         assert result["session"] == "/config/userbot_session"
         assert result["db"] == "/config/telefin.db"
         assert result["port"] == 8420
+
+
+GOOD_ENV = MINIMAL_ENV + "WEB_USERNAME=admin\nWEB_PASSWORD=secret\n"
+
+
+class TestSaveRefusesBrokenStartup:
+    def _client(self, tmp_path, monkeypatch, text=GOOD_ENV):
+        _clear_env(monkeypatch)
+        env_path = tmp_path / ".env"
+        env_path.write_text(text)
+        return _client(monkeypatch, env_path), env_path
+
+    @pytest.mark.parametrize("change", [
+        {"DOWNLOAD_WINDOW_START": "01:00"},
+        {"ALLOWED_USERS": ""},
+        {"TELEGRAM_API_HASH": ""},
+        {"TELEGRAM_API_ID": ""},
+        {"WEB_PORT": "70000"},
+        {"WEB_PORT": "0"},
+        {"WEB_PASSWORD": ""},
+    ])
+    def test_rejected_and_nothing_written(self, tmp_path, monkeypatch, change):
+        client, env_path = self._client(tmp_path, monkeypatch)
+
+        res = client.post("/api/settings", json={**change, "SONARR_URL": "http://x"})
+
+        assert res.status_code == 400
+        assert res.json()["detail"].startswith("Not saved:")
+        assert env_path.read_text() == GOOD_ENV
+
+    def test_both_window_ends_together_are_fine(self, tmp_path, monkeypatch):
+        client, _ = self._client(tmp_path, monkeypatch)
+
+        res = client.post("/api/settings", json={
+            "DOWNLOAD_WINDOW_START": "01:00", "DOWNLOAD_WINDOW_END": "07:00",
+        })
+
+        assert res.status_code == 200
+
+    def test_already_broken_config_can_be_fixed_step_by_step(self, tmp_path, monkeypatch):
+        # Credentials and users missing, and only half a window set: each
+        # save that doesn't add a new problem goes through.
+        broken = "DOWNLOAD_WINDOW_START=01:00\nWEB_USERNAME=admin\n"
+        client, env_path = self._client(tmp_path, monkeypatch, broken)
+
+        steps = [
+            {"TELEGRAM_API_ID": "1", "TELEGRAM_API_HASH": "h"},
+            {"ALLOWED_USERS": "5"},
+            {"DOWNLOAD_WINDOW_END": "07:00"},
+            {"SONARR_URL": "http://x"},
+            {"WEB_PASSWORD": "pw"},
+        ]
+        for step in steps:
+            assert client.post("/api/settings", json=step).status_code == 200, step
+
+        _env_from_file(monkeypatch, env_path)
+        config = Config.from_env()
+        assert config.problems(require_users=True) == []
+        assert not config.auth_half_configured()
+
+
+class TestSettingsFilePermissions:
+    def _docker_client(self, tmp_path, monkeypatch):
+        _clear_env(monkeypatch)
+        monkeypatch.setattr(webapp, "IN_DOCKER", True)
+        for line in GOOD_ENV.splitlines():
+            key, _, value = line.partition("=")
+            monkeypatch.setenv(key, value)
+        settings = tmp_path / "config" / "settings.env"
+        return _client(monkeypatch, settings, DOCKER_LOCKED_KEYS), settings
+
+    def test_new_settings_file_is_private(self, tmp_path, monkeypatch):
+        client, settings = self._docker_client(tmp_path, monkeypatch)
+        old_umask = os.umask(0o022)
+        try:
+            assert client.post("/api/settings", json={"SONARR_URL": "http://x"}).status_code == 200
+            assert client.post("/api/settings", json={"RADARR_URL": "http://y"}).status_code == 200
+        finally:
+            os.umask(old_umask)
+
+        assert stat.S_IMODE(settings.stat().st_mode) == 0o600
+
+    def test_existing_world_readable_file_is_tightened(self, tmp_path, monkeypatch):
+        client, settings = self._docker_client(tmp_path, monkeypatch)
+        settings.parent.mkdir()
+        settings.write_text("SONARR_URL=http://x\n")
+        settings.chmod(0o644)
+
+        assert client.post("/api/settings", json={"RADARR_URL": "http://y"}).status_code == 200
+
+        assert stat.S_IMODE(settings.stat().st_mode) == 0o600
+
+    def test_startup_tightens_existing_file(self, tmp_path):
+        settings = tmp_path / "settings.env"
+        settings.write_text("SONARR_URL='http://saved'\n")
+        settings.chmod(0o644)
+
+        _start_in_docker_mode(tmp_path, settings, COMPOSE_ENV)
+
+        assert stat.S_IMODE(settings.stat().st_mode) == 0o600
+
+    def test_bare_metal_env_keeps_its_mode(self, tmp_path, monkeypatch):
+        _clear_env(monkeypatch)
+        monkeypatch.setattr(webapp, "IN_DOCKER", False)
+        env_path = tmp_path / ".env"
+        env_path.write_text(GOOD_ENV)
+        env_path.chmod(0o640)
+
+        res = _client(monkeypatch, env_path).post("/api/settings", json={"SONARR_URL": "http://x"})
+
+        assert res.status_code == 200
+        assert stat.S_IMODE(env_path.stat().st_mode) == 0o640

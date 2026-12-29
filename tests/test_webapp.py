@@ -159,7 +159,10 @@ class TestWindowSettingValidation:
     def test_accepts_good_time(self, tmp_path, monkeypatch):
         client, _ = make_client(tmp_path, monkeypatch)
 
-        res = client.post("/api/settings", json={"DOWNLOAD_WINDOW_START": "01:00"})
+        res = client.post(
+            "/api/settings",
+            json={"DOWNLOAD_WINDOW_START": "01:00", "DOWNLOAD_WINDOW_END": "07:00"},
+        )
 
         assert res.status_code == 200
 

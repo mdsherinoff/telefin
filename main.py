@@ -75,7 +75,15 @@ async def run() -> None:
                 loop="asyncio",
             )
         )
-        if not (config.web_username and config.web_password) and config.web_host not in (
+        if config.auth_half_configured():
+            # Not fatal (existing installs must keep starting), but say
+            # exactly why the dashboard is open.
+            logger.warning(
+                "Only one of WEB_USERNAME / WEB_PASSWORD is set, so the "
+                "dashboard login is OFF. Set both to require a login, or "
+                "clear both to make open access explicit."
+            )
+        elif not (config.web_username and config.web_password) and config.web_host not in (
             "127.0.0.1", "localhost", "::1",
         ):
             logger.warning(

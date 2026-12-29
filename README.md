@@ -394,6 +394,15 @@ an optional field (an API key, `DOWNLOAD_DIR_TV`, `LOG_FILE`, …) saves it as
 blank, which turns it off; a blank required setting (such as `SESSION_NAME`
 or `DB_PATH`) falls back to its default.
 
+**Saves are checked first.** A save that would stop TeleFin from starting
+(missing Telegram credentials or `ALLOWED_USERS`, only one end of the
+download window, a `WEB_PORT` outside 1–65535) or would switch the login off
+by leaving only one of `WEB_USERNAME`/`WEB_PASSWORD` set is refused with the
+reason, and nothing is written. If the configuration already has such a
+problem, saves that don't add a new one still go through, so you can fix it
+one field at a time. In Docker, `settings.env` is created readable by its
+owner only (mode 600), since it holds API keys and the dashboard password.
+
 **Where it saves:** on a bare-metal install, straight to `.env` beside
 `config.py` (values set in the process environment, e.g. by systemd, still
 take precedence there, as they always have). In Docker, to

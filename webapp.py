@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 from pathlib import Path
 
 import dotenv
@@ -21,7 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 import db
-from config import DEFAULTS, LOCKED_KEYS, SETTINGS_PATH, Config
+from config import DEFAULTS, IN_DOCKER, LOCKED_KEYS, SETTINGS_PATH, Config, make_private
 from db import Database
 from events import EventBus
 from utils import updater
@@ -86,6 +87,55 @@ def _settings_values() -> dict[str, str]:
         values[key] = raw if raw.strip() else DEFAULTS.get(key, "")
 
     return values
+
+
+def _saved_settings() -> dict[str, str]:
+    if not SETTINGS_PATH.is_file():
+        return {}
+
+    return {
+        key: value or ""
+        for key, value in dotenv.dotenv_values(SETTINGS_PATH).items()
+        if key not in LOCKED_KEYS
+    }
+
+
+def _startup_problems(changes: dict[str, str]) -> list[str]:
+    # What would stop (or silently weaken) the next start with these
+    # changes applied on top of the current settings file and environment.
+    env = dict(os.environ)
+    env.update(_saved_settings())
+    env.update(changes)
+    config = Config.from_env(env)
+    problems = config.problems(require_users=True)
+
+    if config.auth_half_configured():
+        problems.append(
+            "Set both WEB_USERNAME and WEB_PASSWORD (or neither): with only "
+            "one of them the dashboard has no login at all."
+        )
+
+    return problems
+
+
+def _write_settings(changes: dict[str, str]) -> None:
+    # Docker's settings.env holds API keys and the dashboard password, so it
+    # is created 0600 (never briefly readable) and kept that way. A
+    # bare-metal .env is the user's own file: its mode is left as it was.
+    SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+    if IN_DOCKER:
+        make_private(SETTINGS_PATH)
+        mode = 0o600
+    else:
+        SETTINGS_PATH.touch(exist_ok=True)
+        mode = stat.S_IMODE(SETTINGS_PATH.stat().st_mode)
+
+    for key, value in changes.items():
+        # set_key rewrites through a temporary file; re-apply the mode in
+        # case a python-dotenv version doesn't carry it over.
+        dotenv.set_key(SETTINGS_PATH, key, value)
+        os.chmod(SETTINGS_PATH, mode)
 
 
 def _disk_stats(config: Config) -> list[dict]:
@@ -369,15 +419,24 @@ def create_app(
                     detail=f"{key} must be a time like 23:30, got: {value!r}",
                 )
 
+        # Refuse a save that would stop TeleFin from starting. Only problems
+        # this save introduces count, so an install that is already
+        # misconfigured can still be fixed one save at a time.
+        changes = {key: str(value) for key, value in payload.items()}
+        before = set(_startup_problems({}))
+        introduced = [p for p in _startup_problems(changes) if p not in before]
+
+        if introduced:
+            raise HTTPException(
+                status_code=400,
+                detail="Not saved: " + " ".join(introduced),
+            )
+
         # Only the keys the page sent are written (it sends just the fields
         # the user changed), so settings the user never touched stay unset
         # and keep following the defaults.
         if payload:
-            SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-            SETTINGS_PATH.touch(exist_ok=True)
-
-        for key, value in payload.items():
-            dotenv.set_key(SETTINGS_PATH, key, str(value))
+            _write_settings(changes)
 
         logger.info(
             "Settings updated via dashboard: %s (restart required to apply)",
