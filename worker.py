@@ -5,7 +5,7 @@ import os
 import shutil
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from telethon.errors import FloodWaitError
 from telethon.tl.types import MessageEmpty
@@ -267,6 +267,11 @@ class DownloadQueue:
                 "(already imported, or removed)"
             )
 
+        if await self.db.file_owner(dest_path) != download_id:
+            raise ValueError(
+                "The file at this path now belongs to another download"
+            )
+
         arr_result = await self._trigger_arr(record["media_type"], dest_path)
         await self.db.update_download(
             download_id, arr_result=arr_result, import_status=db.IMPORT_PENDING
@@ -296,6 +301,8 @@ class DownloadQueue:
             if r["dest_path"]
             and os.path.exists(r["dest_path"])
             and r.get("import_status") != db.IMPORT_CONFIRMED
+            # A file another record wrote there later is that record's.
+            and await self.db.file_owner(r["dest_path"]) == r["id"]
         ]
 
         if not pending:
@@ -329,11 +336,14 @@ class DownloadQueue:
                 logger.exception("Import status sweep failed")
 
     async def _check_imports(self) -> None:
-        # Confirmed "imported" means Sonarr/Radarr report the file in their
-        # history (covers copy/hardlink imports that leave it in place);
-        # that is final. "moved" only means the file has left dest_path,
+        # Confirmed "imported" means Sonarr/Radarr's history shows the path
+        # imported after this record's file was written there (an older
+        # entry for the same path is an earlier file's import); that is
+        # final. "moved" only means this record's file has left dest_path,
         # which an unmounted drive (often still an empty mount point) looks
-        # like too, so it goes back to "pending" if the file reappears.
+        # like too, so it goes back to "pending" if the file reappears --
+        # but only for the record that owns the file: a different record's
+        # new file at the same path doesn't make an old one pending again.
         # When the download directory itself is missing, nothing is known
         # and the status is left alone.
         records = await self.db.list_downloads(status=db.STATUS_COMPLETED, limit=1000)
@@ -344,7 +354,7 @@ class DownloadQueue:
         if not waiting:
             return
 
-        history: dict[str, set[str] | None] = {}
+        history: dict[str, dict | None] = {}
 
         for record in waiting:
             media_type = record["media_type"]
@@ -357,16 +367,21 @@ class DownloadQueue:
 
                 history[media_type] = await fetch_imported_paths(url, key)
 
-            imported_paths = history[media_type]
+            imported = history[media_type]
             dest_path = record["dest_path"]
 
-            if imported_paths is not None and dest_path in imported_paths:
+            if imported and dest_path in imported and _imported_after_write(
+                imported[dest_path], record,
+            ):
                 new_status = db.IMPORT_CONFIRMED
             elif not dest_path:
                 new_status = db.IMPORT_MOVED
             elif not os.path.isdir(os.path.dirname(dest_path)):
                 continue
-            elif os.path.exists(dest_path):
+            elif (
+                os.path.exists(dest_path)
+                and await self.db.file_owner(dest_path) == record["id"]
+            ):
                 new_status = db.IMPORT_PENDING
             else:
                 new_status = db.IMPORT_MOVED
@@ -806,8 +821,40 @@ class _ProgressTracker:
         return max(0.0, self._speed)
 
 
+# How far Sonarr/Radarr's clock may be behind ours when comparing an import
+# time with when the file was written.
+CLOCK_SKEW = timedelta(minutes=2)
+
+
+def _imported_after_write(imported_at: datetime | None, record: dict) -> bool:
+    # A history entry counts for this record only if it is newer than the
+    # record's file (minus some clock skew). An entry without a date can't
+    # be told apart from an earlier import of the same path, so it doesn't
+    # count; the file leaving dest_path still marks the record "moved".
+    written = _parse_iso(record.get("written_at") or record.get("completed_at"))
+
+    if written is None:
+        # No time known for the file at all (written_at is only recorded
+        # from this version on, and completed_at is missing): as before, a
+        # path match is enough.
+        return True
+
+    return imported_at is not None and imported_at >= written - CLOCK_SKEW
+
+
+def _parse_iso(value: str | None) -> datetime | None:
+    if not value:
+        return None
+
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
 def _now_iso() -> str:
-    from datetime import datetime, timezone
     return datetime.now(timezone.utc).isoformat()
 
 

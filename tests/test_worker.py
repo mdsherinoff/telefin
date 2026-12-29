@@ -31,6 +31,10 @@ class FakeDatabase:
         if download_id in self._rows:
             self._rows[download_id].update(fields)
 
+    async def file_owner(self, dest_path: str) -> int | None:
+        ids = [r["id"] for r in self._rows.values() if r.get("dest_path") == dest_path]
+        return max(ids) if ids else None
+
     async def cancel_if_queued(self, download_id: int, error: str) -> bool:
         row = self._rows.get(download_id)
         if not row or row["status"] != db.STATUS_QUEUED:

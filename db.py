@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS downloads (
     completed_at  TEXT,
     priority      INTEGER NOT NULL DEFAULT 0,
     import_status TEXT,
-    owns_file     INTEGER NOT NULL DEFAULT 0
+    owns_file     INTEGER NOT NULL DEFAULT 0,
+    written_at    TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_downloads_status ON downloads(status);
@@ -91,6 +92,7 @@ class Database:
             ("priority", "INTEGER NOT NULL DEFAULT 0"),
             ("import_status", "TEXT"),
             ("owns_file", "INTEGER NOT NULL DEFAULT 0"),
+            ("written_at", "TEXT"),
         ):
             if column not in existing:
                 await self._conn.execute(
@@ -256,7 +258,31 @@ class Database:
             """,
             (download_id, download_id, download_id),
         )
-        await self.update_download(download_id, **fields)
+        await self.update_download(download_id, written_at=_now(), **fields)
+
+    async def file_owner(self, dest_path: str) -> int | None:
+        # The record whose download is the file now at dest_path, if known.
+        cursor = await self._conn.execute(
+            "SELECT id FROM downloads WHERE dest_path = ? AND owns_file = 1 LIMIT 1",
+            (dest_path,),
+        )
+        row = await cursor.fetchone()
+
+        if row:
+            return row["id"]
+
+        # Nobody is marked (rows from before ownership was recorded, where
+        # the migration couldn't tell): the newest completed record with
+        # the path is the last one that could have written it.
+        cursor = await self._conn.execute(
+            """
+            SELECT id FROM downloads WHERE dest_path = ? AND status = ?
+            ORDER BY id DESC LIMIT 1
+            """,
+            (dest_path, STATUS_COMPLETED),
+        )
+        row = await cursor.fetchone()
+        return row["id"] if row else None
 
     async def cancel_if_queued(self, download_id: int, error: str) -> bool:
         # Conditional, like claim_download: exactly one of a cancel and a

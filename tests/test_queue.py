@@ -1,6 +1,7 @@
 import asyncio
 import inspect
 import os
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import db
@@ -508,8 +509,8 @@ class TestImportStatus:
 
     def test_moved_flips_back_when_file_reappears(self, tmp_path, monkeypatch):
         async def build(h, a, path):
+            await self._written(h, a, path)
             await h.db.update_download(a, import_status=db.IMPORT_MOVED)
-            open(path, "w").close()  # the drive was remounted
 
         assert self._check(tmp_path, monkeypatch, build) == db.IMPORT_PENDING
 
@@ -530,17 +531,140 @@ class TestImportStatus:
 
     def test_confirmed_import_is_final(self, tmp_path, monkeypatch):
         async def build(h, a, path):
+            await self._written(h, a, path)
             await h.db.update_download(a, import_status=db.IMPORT_CONFIRMED)
-            open(path, "w").close()
 
         # History no longer lists it (scrolled past 200 entries).
-        result = self._check(tmp_path, monkeypatch, build, history=set())
+        result = self._check(tmp_path, monkeypatch, build, history={})
         assert result == db.IMPORT_CONFIRMED
+
+    def _written(self, h, a, path):
+        # The record wrote its file now (sets written_at and ownership).
+        open(path, "w").close()
+        return h.db.mark_file_written(a, status=db.STATUS_COMPLETED)
 
     def test_history_confirms_import(self, tmp_path, monkeypatch):
         async def build(h, a, path):
-            open(path, "w").close()
-            history.add(path)
+            await self._written(h, a, path)
+            history[path] = datetime.now(timezone.utc)
 
-        history = set()
+        history = {}
         assert self._check(tmp_path, monkeypatch, build, history=history) == db.IMPORT_CONFIRMED
+
+    def test_older_import_of_same_path_does_not_confirm(self, tmp_path, monkeypatch):
+        # History shows this path imported an hour ago: an earlier file.
+        async def build(h, a, path):
+            await self._written(h, a, path)
+            history[path] = datetime.now(timezone.utc) - timedelta(hours=1)
+
+        history = {}
+        assert self._check(tmp_path, monkeypatch, build, history=history) == db.IMPORT_PENDING
+
+    def test_small_clock_skew_still_confirms(self, tmp_path, monkeypatch):
+        async def build(h, a, path):
+            await self._written(h, a, path)
+            history[path] = datetime.now(timezone.utc) - timedelta(seconds=30)
+
+        history = {}
+        assert self._check(tmp_path, monkeypatch, build, history=history) == db.IMPORT_CONFIRMED
+
+    def test_undated_history_entry_does_not_confirm(self, tmp_path, monkeypatch):
+        async def build(h, a, path):
+            await self._written(h, a, path)
+            history[path] = None
+
+        history = {}
+        assert self._check(tmp_path, monkeypatch, build, history=history) == db.IMPORT_PENDING
+
+    def test_another_records_new_file_does_not_revive_old_record(self, tmp_path, monkeypatch):
+        # Review 8: an old "moved" record's path now holds a newer record's
+        # file. Only the newer one is pending (and re-announced).
+        async def build(h, a, path):
+            await h.db.update_download(a, import_status=db.IMPORT_MOVED)
+            newer = await h.add("a.mkv", 2)
+            await h.db.update_download(newer, dest_path=path)
+            open(path, "w").close()
+            await h.db.mark_file_written(newer, status=db.STATUS_COMPLETED)
+
+        assert self._check(tmp_path, monkeypatch, build) == db.IMPORT_MOVED
+
+    def test_migrated_rows_fall_back_to_newest_completed(self, tmp_path, monkeypatch):
+        # No ownership recorded (pre-upgrade rows): the newest completed
+        # record with the path is treated as the file's owner.
+        async def build(h, a, path):
+            newer = await h.add("new.mkv", 3)
+            await h.db.update_download(newer, dest_path=path, status=db.STATUS_COMPLETED)
+            await h.db.update_download(a, import_status=db.IMPORT_MOVED)
+            open(path, "w").close()
+
+        # `newer` is the likelier writer of the file, so `a` stays moved.
+        assert self._check(tmp_path, monkeypatch, build) == db.IMPORT_MOVED
+
+
+class TestArrDates:
+    def test_parses_dotnet_dates(self):
+        from utils.arr_status import parse_arr_date
+
+        assert parse_arr_date("2024-05-01T12:34:56.1234567Z") == datetime(
+            2024, 5, 1, 12, 34, 56, 123456, tzinfo=timezone.utc,
+        )
+        assert parse_arr_date("2024-05-01T12:34:56Z").tzinfo == timezone.utc
+        assert parse_arr_date("2024-05-01T14:34:56+02:00") == datetime(
+            2024, 5, 1, 12, 34, 56, tzinfo=timezone.utc,
+        )
+        assert parse_arr_date(None) is None
+        assert parse_arr_date("yesterday") is None
+
+    def test_history_keeps_latest_date_per_path(self, monkeypatch):
+        import httpx
+
+        from utils import arr_status
+
+        records = [
+            {"date": "2024-05-01T10:00:00Z", "data": {"droppedPath": "/dl/a.mkv"}},
+            {"date": "2024-05-03T10:00:00Z", "data": {"droppedPath": "/dl/a.mkv"}},
+            {"date": None, "data": {"droppedPath": "/dl/b.mkv"}},
+            {"date": "2024-05-02T10:00:00Z", "data": {}},
+        ]
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"records": records})
+        )
+        real_client = httpx.AsyncClient
+        monkeypatch.setattr(
+            arr_status.httpx, "AsyncClient",
+            lambda **kw: real_client(transport=transport, **kw),
+        )
+
+        result = asyncio.run(arr_status.fetch_imported_paths("http://arr", "key"))
+
+        assert result == {
+            "/dl/a.mkv": datetime(2024, 5, 3, 10, tzinfo=timezone.utc),
+            "/dl/b.mkv": None,
+        }
+
+
+class TestRenotifyOwnership:
+    def test_only_the_files_owner_is_reannounced(self, tmp_path):
+        async def scenario():
+            async with Harness(tmp_path) as h:
+                old = await h.add("a.mkv", 1)
+                path = (await h.db.get_download(old))["dest_path"]
+                await h.db.update_download(old, status=db.STATUS_COMPLETED, import_status=db.IMPORT_MOVED)
+                new = await h.add("a.mkv", 2)
+                await h.db.update_download(new, dest_path=path)
+                open(path, "w").close()
+                await h.db.mark_file_written(new, status=db.STATUS_COMPLETED)
+
+                await h.queue._renotify_pending()
+                rows = {i: await h.db.get_download(i) for i in (old, new)}
+                try:
+                    await h.queue.renotify(old)
+                    manual = "allowed"
+                except ValueError:
+                    manual = "refused"
+                return rows[old]["arr_result"], rows[new]["arr_result"], manual
+
+        old_result, new_result, manual = asyncio.run(scenario())
+        assert old_result is None
+        assert new_result == "Radarr scan failed"  # no Radarr in tests
+        assert manual == "refused"
