@@ -50,6 +50,19 @@ class TestIsTvShow:
     def test_case_insensitive(self):
         assert is_tv_show("show.name.s01e02.MKV") is True
 
+    def test_resolution_is_not_an_episode(self):
+        assert is_tv_show("Movie.2024.1920x1080.mkv") is False
+        assert is_tv_show("Movie.2024.1280x720.mkv") is False
+
+    def test_audio_codec_tag_is_not_an_episode(self):
+        assert is_tv_show("Movie.2024.DDP5.1x264.mkv") is False
+        assert is_tv_show("Movie.2024.AAC2.0.x265.mkv") is False
+
+    def test_separated_season_and_episode(self):
+        assert is_tv_show("Show.S01.E02.mkv") is True
+        assert is_tv_show("Show S01 E02.mkv") is True
+        assert is_tv_show("Show.12x05.720p.mkv") is True
+
 
 class TestSafeDestination:
     def test_basic_join(self, tmp_path):

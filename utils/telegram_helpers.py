@@ -144,21 +144,22 @@ def setup_logging(level: str | None = None) -> None:
     )
 
 
+# S01E02, S01.E02, S01 E02, s1e2 -- not preceded by a letter or digit, so
+# words like "Fans01e02" don't count.
+_SEASON_EPISODE = re.compile(r"(?<![a-z0-9])s\d{1,2}[ ._-]?e\d{1,3}(?!\d)")
+# 1x01 / 12x05, but not resolutions like 1920x1080 or codec tags like
+# DDP5.1x264: the season may not follow a digit, and the episode is exactly
+# two digits not followed by another.
+_NUMBERED_EPISODE = re.compile(r"(?<![0-9])\d{1,2}x\d{2}(?!\d)")
+
+
 def is_tv_show(filename: str) -> bool:
     # Detect whether filename looks like a TV episode.
-    # Matches: Show.Name.S01E01.mkv, Show.Name.1x01.mkv
-    patterns = [
-        r"s\d{1,2}e\d{1,2}",
-        r"\d{1,2}x\d{1,2}",
-    ]
-
     filename = filename.lower()
 
-    for pattern in patterns:
-        if re.search(pattern, filename):
-            return True
-
-    return False
+    return bool(
+        _SEASON_EPISODE.search(filename) or _NUMBERED_EPISODE.search(filename)
+    )
 
 def detect_media_type(filename: str) -> str:
     return "tv" if is_tv_show(filename) else "movie"
@@ -172,7 +173,7 @@ def safe_destination(download_dir: str, filename: str) -> tuple[str, str]:
         return safe_name, dest_path
 
     # Another (differently-sized) file already sits at this path -- true
-    # duplicates are caught earlier via find_completed_duplicate, so this
+    # duplicates are caught earlier via find_duplicate, so this
     # collision is a distinct file that happens to sanitize to the same
     # name. Suffix it rather than risk clobbering the existing one.
     stem, ext = os.path.splitext(safe_name)
