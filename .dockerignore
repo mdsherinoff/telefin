@@ -2,14 +2,24 @@ venv/
 __pycache__/
 .pytest_cache/
 *.pyc
-*.session
-*.session-journal
-.env
-*.db
-*.db-wal
-*.db-shm
+
+# Secrets and runtime state. Patterns without **/ only match the build
+# context root, so a session or database under config/ (the Compose volume)
+# would otherwise be baked into the image by `COPY . .`.
+config/
+**/*.session
+**/*.session-journal
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.db-journal
+**/.env
+**/.env.*
+!.env.example
+
 .git
 .github/
+.claude/
 .DS_Store
 tests/
 services/
