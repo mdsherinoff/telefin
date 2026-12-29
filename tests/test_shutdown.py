@@ -32,6 +32,7 @@ SCRIPT = textwrap.dedent('''
     from worker import DownloadQueue
 
     HOLD = {hold!r}  # message ids whose download only ends on disconnect
+    START_FAILS = {start_fails!r}
 
     class FakeClient:
         # Like Telethon: once disconnected, every request raises.
@@ -41,7 +42,9 @@ SCRIPT = textwrap.dedent('''
             if self.done.is_set():
                 raise ConnectionError("Cannot send requests while disconnected")
         async def start(self):
-            pass
+            if START_FAILS:
+                # A revoked session with no terminal to log in again.
+                raise EOFError("EOF when reading a line")
         async def run_until_disconnected(self):
             await self.done.wait()
         async def disconnect(self):
@@ -128,16 +131,21 @@ def _status(db_path: str, download_id: int) -> str:
     return _rows(db_path)[download_id][0]
 
 
-def _start(tmp_path, port, db_path, download_dir, hold=()):
+def _spawn(tmp_path, port, db_path, download_dir, hold=(), start_fails=False):
     script = tmp_path / "run_main.py"
     script.write_text(SCRIPT.format(
         root=str(ROOT), db=db_path, dl=download_dir, port=port, hold=set(hold),
+        start_fails=start_fails,
     ))
     env = {k: v for k, v in os.environ.items() if k != "TELEFIN_DOCKER"}
-    proc = subprocess.Popen(
+    return subprocess.Popen(
         [sys.executable, str(script)], cwd=tmp_path, env=env,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
+
+
+def _start(tmp_path, port, db_path, download_dir, hold=()):
+    proc = _spawn(tmp_path, port, db_path, download_dir, hold)
     _wait_for(
         lambda: proc.poll() is not None or urllib.request.urlopen(
             f"http://127.0.0.1:{port}/api/health", timeout=1
@@ -211,3 +219,20 @@ def test_shutdown_keeps_queued_files_queued(tmp_path):
     result = asyncio.run(restart())
     assert [r["id"] for r in result["queued"]] == ids[1:]
     assert _status(db_path, ids[0]) == "failed"
+
+
+def test_failed_telegram_login_exits_instead_of_hanging(tmp_path):
+    db_path = str(tmp_path / "t.db")
+    download_dir = str(tmp_path / "dl")
+    proc = _spawn(tmp_path, _free_port(), db_path, download_dir, start_fails=True)
+
+    try:
+        output, _ = proc.communicate(timeout=20)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        output, _ = proc.communicate()
+        raise AssertionError("TeleFin hung after client.start() failed:\n" + output)
+
+    assert proc.returncode != 0
+    assert "EOFError" in output
+    assert "MARK database closed" in output

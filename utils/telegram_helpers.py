@@ -126,23 +126,39 @@ def setup_logging(level: str | None = None) -> None:
     # Bare (non-Docker) deployments often redirect stdout to a plain file,
     # which grows forever. LOG_FILE opts into rotation on top of whatever's
     # already capturing stdout (journald, Docker's log driver, etc.).
-    log_file = os.getenv("LOG_FILE")
+    # A log file that can't be opened must never stop TeleFin starting (the
+    # dashboard can set LOG_FILE): create its folder if needed, otherwise
+    # warn and keep logging to stdout.
+    log_file = (os.getenv("LOG_FILE") or "").strip()
+    file_error = None
     if log_file:
         from logging.handlers import RotatingFileHandler
 
-        handlers.append(
-            RotatingFileHandler(
-                log_file,
-                maxBytes=_get_int_env("LOG_MAX_BYTES", 10 * 1024 * 1024),
-                backupCount=_get_int_env("LOG_BACKUP_COUNT", 5),
+        try:
+            folder = os.path.dirname(log_file)
+            if folder:
+                os.makedirs(folder, exist_ok=True)
+            handlers.append(
+                RotatingFileHandler(
+                    log_file,
+                    maxBytes=_get_int_env("LOG_MAX_BYTES", 10 * 1024 * 1024),
+                    backupCount=_get_int_env("LOG_BACKUP_COUNT", 5),
+                )
             )
-        )
+        except OSError as e:
+            file_error = e
 
     logging.basicConfig(
         level=getattr(logging, level.upper(), logging.INFO),
         format=fmt,
         handlers=handlers,
     )
+
+    if file_error:
+        logger.warning(
+            "Could not write to LOG_FILE %s (%s); logging to stdout only",
+            log_file, file_error,
+        )
 
 
 # S01E02, S01.E02, S01 E02, s1e2, S01E1015 (long-running anime numbers

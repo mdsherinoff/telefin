@@ -152,3 +152,36 @@ class TestCleanupOrphanedPartials:
         missing = tmp_path / "does-not-exist"
 
         assert cleanup_orphaned_partials([str(missing)]) == 0
+
+
+class TestSetupLoggingFile:
+    def _setup(self, monkeypatch, log_file):
+        import logging
+
+        from utils import telegram_helpers
+
+        monkeypatch.setenv("LOG_FILE", str(log_file))
+        calls = {}
+        monkeypatch.setattr(logging, "basicConfig", lambda **kw: calls.update(kw))
+        telegram_helpers.setup_logging()
+        for handler in calls["handlers"]:
+            if handler is not calls["handlers"][0]:
+                handler.close()
+        return calls["handlers"]
+
+    def test_missing_folder_is_created(self, tmp_path, monkeypatch):
+        log_file = tmp_path / "logs" / "deep" / "telefin.log"
+
+        handlers = self._setup(monkeypatch, log_file)
+
+        assert len(handlers) == 2
+        assert log_file.parent.is_dir()
+
+    def test_unusable_path_falls_back_to_stdout(self, tmp_path, monkeypatch, caplog):
+        blocker = tmp_path / "not-a-folder"
+        blocker.write_text("x")
+
+        handlers = self._setup(monkeypatch, blocker / "telefin.log")
+
+        assert len(handlers) == 1  # stdout only, and no exception
+        assert "logging to stdout only" in caplog.text

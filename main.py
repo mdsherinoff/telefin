@@ -54,6 +54,17 @@ async def run() -> None:
     database = Database(config.db_path)
     await database.connect()
 
+    # Everything from here on is covered by this cleanup. Without it, a
+    # failure such as client.start() raising (e.g. a revoked session with
+    # no terminal to log in again) left aiosqlite's thread running, so the
+    # process hung instead of exiting and systemd/Docker never restarted it.
+    try:
+        await _run_with(config, database)
+    finally:
+        await database.close()
+
+
+async def _run_with(config: Config, database: Database) -> None:
     recovered = await database.recover_after_restart()
     if recovered["failed"]:
         logger.info("Marked %d interrupted download(s) as failed", recovered["failed"])
@@ -67,11 +78,26 @@ async def run() -> None:
 
     client = build_client(config)
     print("Userbot starting...")
-    await client.start()
+
+    try:
+        await client.start()
+    except BaseException:
+        with contextlib.suppress(Exception):
+            await client.disconnect()
+        raise
 
     queue = DownloadQueue(client, database, bus, config)
     queue.start()
 
+    try:
+        await _serve(config, database, bus, client, queue, recovered)
+    finally:
+        await queue.stop()
+        with contextlib.suppress(Exception):
+            await client.disconnect()
+
+
+async def _serve(config, database, bus, client, queue, recovered) -> None:
     # Files still queued at shutdown pick up where they left off, in order.
     for record in recovered["queued"]:
         await queue.enqueue(Job(record["id"]), record["priority"])
@@ -155,8 +181,6 @@ async def run() -> None:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        await queue.stop()
-        await database.close()
 
 def main() -> None:
     try:
