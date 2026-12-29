@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 import db
-from config import ENV_PATH, Config
+from config import DEFAULTS, LOCKED_KEYS, SETTINGS_PATH, Config
 from db import Database
 from events import EventBus
 from utils import updater
@@ -64,6 +64,28 @@ SETTINGS_NUMERIC_KEYS = {
     "LOG_MAX_BYTES",
     "LOG_BACKUP_COUNT",
 }
+
+
+def _settings_values() -> dict[str, str]:
+    # What the Settings form shows: the value this install will actually use
+    # on its next start. A value saved in the settings file wins, then the
+    # process environment (systemd, or Compose's env_file in Docker), then
+    # the built-in default -- so the form never shows a blank that, saved
+    # back, would silently change behaviour. Locked keys only ever come from
+    # the environment, since the settings file can't change them.
+    saved = dotenv.dotenv_values(SETTINGS_PATH) if SETTINGS_PATH.is_file() else {}
+    values = {}
+
+    for key in SETTINGS_KEYS:
+        if key not in LOCKED_KEYS and key in saved:
+            raw = saved[key]
+        else:
+            raw = os.environ.get(key)
+
+        raw = raw or ""
+        values[key] = raw if raw.strip() else DEFAULTS.get(key, "")
+
+    return values
 
 
 def _disk_stats(config: Config) -> list[dict]:
@@ -299,8 +321,11 @@ def create_app(
 
     @app.get("/api/settings")
     async def get_settings(_: None = Depends(check_auth)) -> dict:
-        values = dotenv.dotenv_values(ENV_PATH)
-        return {key: values.get(key, "") for key in SETTINGS_KEYS}
+        return {
+            "values": _settings_values(),
+            "locked": sorted(LOCKED_KEYS),
+            "path": str(SETTINGS_PATH),
+        }
 
     @app.post("/api/settings")
     async def update_settings(
@@ -313,6 +338,17 @@ def create_app(
             raise HTTPException(
                 status_code=400,
                 detail=f"Unknown setting(s): {', '.join(sorted(unknown))}",
+            )
+
+        locked = LOCKED_KEYS & set(payload)
+
+        if locked:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{', '.join(sorted(locked))} can't be changed here in "
+                    "Docker; set it in docker-compose.yml instead"
+                ),
             )
 
         for key in SETTINGS_NUMERIC_KEYS & set(payload):
@@ -333,8 +369,15 @@ def create_app(
                     detail=f"{key} must be a time like 23:30, got: {value!r}",
                 )
 
+        # Only the keys the page sent are written (it sends just the fields
+        # the user changed), so settings the user never touched stay unset
+        # and keep following the defaults.
+        if payload:
+            SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+            SETTINGS_PATH.touch(exist_ok=True)
+
         for key, value in payload.items():
-            dotenv.set_key(ENV_PATH, key, str(value))
+            dotenv.set_key(SETTINGS_PATH, key, str(value))
 
         logger.info(
             "Settings updated via dashboard: %s (restart required to apply)",

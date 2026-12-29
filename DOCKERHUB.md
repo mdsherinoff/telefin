@@ -49,7 +49,11 @@ Dashboard: `http://YOUR_SERVER_IP:8420`
 
 ## Configuration
 
-Set these in a `.env` file (see `.env.example` in the repo):
+Set these in a `.env` file (see `.env.example` in the repo). Changes made
+later on the dashboard's Settings page are saved to `./config/settings.env` on
+the volume and **take precedence** over `.env` at startup; delete a line there
+to fall back to `.env` again. `SESSION_NAME`, `DB_PATH`, `WEB_HOST` and
+`WEB_PORT` are fixed by the container and read-only on the Settings page.
 
 | Variable | What it is |
 |---|---|

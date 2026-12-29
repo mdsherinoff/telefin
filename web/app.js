@@ -484,29 +484,42 @@ async function loadConfig() {
 
 // settings
 
-function renderSettingsField(field, value) {
-  const help = field.help ? `<div class="field-help">${escapeHtml(field.help)}</div>` : "";
+function renderSettingsField(field, value, locked) {
+  // Locked fields (SESSION_NAME, DB_PATH, WEB_HOST, WEB_PORT in Docker) are
+  // set by the container; show them, but read-only.
+  const helpText = locked
+    ? "Set by the container (docker-compose.yml); can't be changed here."
+    : field.help;
+  const help = helpText ? `<div class="field-help">${escapeHtml(helpText)}</div>` : "";
+  const disabled = locked ? "disabled" : "";
 
   if (field.type === "checkbox") {
     const checked = TRUE_VALUES.has(String(value).toLowerCase()) ? "checked" : "";
     return `
       <div class="field-row field-row-checkbox">
         <label class="field-label">
-          <input type="checkbox" data-key="${field.key}" ${checked} />
+          <input type="checkbox" data-key="${field.key}" ${checked} ${disabled} />
           ${escapeHtml(field.label)}
         </label>
       </div>`;
   }
 
   if (field.type === "select") {
-    const opts = field.options
-      .map((o) => `<option value="${escapeHtml(o)}" ${o === value ? "selected" : ""}>${escapeHtml(o)}</option>`)
+    // Match case-insensitively, and keep an unexpected value as its own
+    // option, so the select shows what is really set instead of silently
+    // falling back to its first option.
+    const current = String(value).toUpperCase();
+    const options = field.options.includes(current) || !current
+      ? field.options
+      : [...field.options, String(value)];
+    const opts = options
+      .map((o) => `<option value="${escapeHtml(o)}" ${o.toUpperCase() === current ? "selected" : ""}>${escapeHtml(o)}</option>`)
       .join("");
     return `
       <div class="field-row">
         <label class="field-label">${escapeHtml(field.label)}</label>
         <div class="field-control">
-          <select data-key="${field.key}">${opts}</select>
+          <select data-key="${field.key}" ${disabled}>${opts}</select>
           ${help}
         </div>
       </div>`;
@@ -518,7 +531,7 @@ function renderSettingsField(field, value) {
         <label class="field-label">${escapeHtml(field.label)}</label>
         <div class="field-control">
           <div class="field-control-password">
-            <input type="password" data-key="${field.key}" value="${escapeHtml(value)}" autocomplete="off" />
+            <input type="password" data-key="${field.key}" value="${escapeHtml(value)}" autocomplete="off" ${disabled} />
             <button type="button" class="field-reveal" data-reveal="${field.key}" title="Show/hide">${ICONS.eye}</button>
           </div>
           ${help}
@@ -530,20 +543,21 @@ function renderSettingsField(field, value) {
     <div class="field-row">
       <label class="field-label">${escapeHtml(field.label)}</label>
       <div class="field-control">
-        <input type="text" data-key="${field.key}" value="${escapeHtml(value)}" autocomplete="off" />
+        <input type="text" data-key="${field.key}" value="${escapeHtml(value)}" autocomplete="off" ${disabled} />
         ${help}
       </div>
     </div>`;
 }
 
-function renderSettingsForm(values) {
+function renderSettingsForm(values, locked) {
+  const field = (f) => renderSettingsField(f, values[f.key] ?? "", locked.has(f.key));
   el("settings-basic").innerHTML = SETTINGS_SCHEMA
     .filter((f) => f.group === "basic")
-    .map((f) => renderSettingsField(f, values[f.key] ?? ""))
+    .map(field)
     .join("");
   el("settings-advanced").innerHTML = SETTINGS_SCHEMA
     .filter((f) => f.group === "advanced")
-    .map((f) => renderSettingsField(f, values[f.key] ?? ""))
+    .map(field)
     .join("");
 
   document.querySelectorAll(".field-reveal").forEach((btn) => {
@@ -558,34 +572,53 @@ function renderSettingsForm(values) {
 
 async function loadSettings() {
   const res = await fetch("/api/settings");
-  const values = await res.json();
-  renderSettingsForm(values);
+  const body = await res.json();
+  renderSettingsForm(body.values || {}, new Set(body.locked || []));
+  state.settingsInitial = readSettingsForm();
   el("settings-restart-banner").hidden = true;
 }
 
-function collectSettingsPayload() {
-  const payload = {};
+// Current value of every editable control, as the string that would be
+// saved. Disabled (locked) controls are left out.
+function readSettingsForm() {
+  const values = {};
   for (const field of SETTINGS_SCHEMA) {
-    if (field.type === "checkbox") {
-      const input = document.querySelector(`input[data-key="${field.key}"]`);
-      payload[field.key] = input.checked ? "true" : "false";
-      continue;
-    }
     const input = document.querySelector(`[data-key="${field.key}"]`);
-    if (input) payload[field.key] = input.value;
+    if (!input || input.disabled) continue;
+    values[field.key] = field.type === "checkbox"
+      ? (input.checked ? "true" : "false")
+      : input.value;
+  }
+  return values;
+}
+
+// Only fields the user changed since the form loaded. Sending everything
+// would write every unset setting into the file -- blanks and all -- and
+// pin it there even when the user never touched it.
+function collectSettingsPayload() {
+  const initial = state.settingsInitial || {};
+  const payload = {};
+  for (const [key, value] of Object.entries(readSettingsForm())) {
+    if (value !== initial[key]) payload[key] = value;
   }
   return payload;
 }
 
 async function saveSettings() {
+  const payload = collectSettingsPayload();
+  if (!Object.keys(payload).length) {
+    toast("No changes to save");
+    return;
+  }
   try {
     const res = await fetch("/api/settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(collectSettingsPayload()),
+      body: JSON.stringify(payload),
     });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(body.detail || "Save failed");
+    Object.assign(state.settingsInitial, payload);
     el("settings-restart-banner").hidden = false;
     toast("Settings saved");
   } catch (e) {

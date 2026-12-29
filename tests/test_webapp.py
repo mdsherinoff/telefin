@@ -61,7 +61,12 @@ class TestDiskStats:
 def make_client(tmp_path, monkeypatch) -> TestClient:
     env_path = tmp_path / ".env"
     env_path.write_text("TELEGRAM_API_ID=1\nRADARR_API_KEY=oldkey\n")
-    monkeypatch.setattr(webapp, "ENV_PATH", env_path)
+    monkeypatch.setattr(webapp, "SETTINGS_PATH", env_path)
+    monkeypatch.setattr(webapp, "LOCKED_KEYS", frozenset())
+    # Whatever the developer's own .env put into the environment at import
+    # time must not leak into what the Settings page reports.
+    for key in webapp.SETTINGS_KEYS:
+        monkeypatch.delenv(key, raising=False)
 
     config = make_config()
     app = create_app(config, database=None, bus=EventBus(), queue=None)
@@ -75,10 +80,10 @@ class TestSettingsEndpoint:
         res = client.get("/api/settings")
 
         assert res.status_code == 200
-        body = res.json()
+        body = res.json()["values"]
         assert body["TELEGRAM_API_ID"] == "1"
         assert body["RADARR_API_KEY"] == "oldkey"
-        assert body["SONARR_API_KEY"] == ""  # not set in the file -> empty string
+        assert body["SONARR_API_KEY"] == ""  # optional and unset -> empty string
 
     def test_post_writes_to_env_file(self, tmp_path, monkeypatch):
         client, env_path = make_client(tmp_path, monkeypatch)

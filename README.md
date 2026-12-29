@@ -113,6 +113,17 @@ The session file and SQLite database are stored on the `./config` volume, so
 they survive rebuilds. You don't set `SESSION_NAME`/`DB_PATH` for Docker —
 Compose points them at `/config` automatically.
 
+Changes made later on the dashboard's **Settings** page are saved to
+`./config/settings.env` (on the volume, so they survive `docker compose up
+--build` and container recreation), not to `.env`. At startup, a value in
+`settings.env` **wins** over the same value from `.env`/Compose. Without a
+`settings.env` (the default), the container uses `.env` and Compose exactly
+as before. To undo a dashboard change, delete its line from
+`./config/settings.env` (or the whole file) and restart. `SESSION_NAME`,
+`DB_PATH`, `WEB_HOST` and `WEB_PORT` are fixed by the container and shown
+read-only on the Settings page; change `WEB_PORT` in `docker-compose.yml`
+(together with the port mapping) if you need to.
+
 ### 2. One-time Telegram login
 
 Telethon needs an interactive login once to create the session file. Run the
@@ -376,10 +387,22 @@ and the Telegram login prompt (phone number, confirmation code) only works
 in a terminal. Everything else, once TeleFin is running for the first time,
 is fair game from this page.
 
-**Changes require a restart.** Saving writes straight to `.env`, but nothing
-hot-reloads — the page tells you this after saving. Restart the same way you
-would after any other config change (see [Updating](#updating) below for the
-exact commands).
+The page shows the value each setting will actually use, including the
+built-in default for anything you never set. Saving writes **only the fields
+you changed**, so untouched settings keep following their defaults. Clearing
+an optional field (an API key, `DOWNLOAD_DIR_TV`, `LOG_FILE`, …) saves it as
+blank, which turns it off; a blank required setting (such as `SESSION_NAME`
+or `DB_PATH`) falls back to its default.
+
+**Where it saves:** on a bare-metal install, straight to `.env` beside
+`config.py` (values set in the process environment, e.g. by systemd, still
+take precedence there, as they always have). In Docker, to
+`./config/settings.env`, which takes precedence over `.env`/Compose — see
+[Running with Docker](#running-with-docker-recommended).
+
+**Changes require a restart.** Nothing hot-reloads — the page tells you
+this after saving. Restart the same way you would after any other config
+change (see [Updating](#updating) below for the exact commands).
 
 ---
 
@@ -466,8 +489,9 @@ The.Movie.2024.mkv      ← treated as movie
 
 ## Updating
 
-Updates never touch your data: the `.env`, the Telegram session file, and the
-SQLite database are all gitignored (and on the `./config` volume in Docker),
+Updates never touch your data: the `.env`, the Telegram session file, the
+SQLite database and Docker's `settings.env` are all gitignored (and on the
+`./config` volume in Docker),
 so they survive every update. The database schema is unchanged between
 versions — no migration steps needed.
 

@@ -15,9 +15,10 @@ pytestmark = pytest.mark.skipif(not shutil.which("node"), reason="node not insta
 
 def _extract(source: str, name: str) -> str:
     # Top-level declarations in app.js end at the first line that is just
-    # "}" or "};" -- enough to lift one function or constant out of the file.
-    match = re.search(
-        rf"^(?:function {name}\(|const {name} = ).*?^}};?$",
+    # "}", "};" or "];" -- enough to lift one function or constant out.
+    # One-line constants (const X = ...;) are matched first.
+    match = re.search(rf"^const {name} = [^\n]*;$", source, re.M) or re.search(
+        rf"^(?:function {name}\(|const {name} = ).*?^[}}\]];?$",
         source, re.S | re.M,
     )
     assert match, f"{name} not found in app.js"

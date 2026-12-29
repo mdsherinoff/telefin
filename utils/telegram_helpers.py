@@ -117,7 +117,7 @@ def _get_int_env(name: str, default: int) -> int:
 
 def setup_logging(level: str | None = None) -> None:
     if level is None:
-        level = os.getenv("LOG_LEVEL", "INFO")
+        level = os.getenv("LOG_LEVEL", "").strip() or "INFO"
 
     fmt = "%(asctime)s | %(levelname)s | %(name)s | %(message)s"
     handlers: list[logging.Handler] = [logging.StreamHandler()]
