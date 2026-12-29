@@ -58,6 +58,9 @@ class TestIsTvShow:
         assert is_tv_show("Movie.2024.DDP5.1x264.mkv") is False
         assert is_tv_show("Movie.2024.AAC2.0.x265.mkv") is False
 
+    def test_four_digit_episode(self):
+        assert is_tv_show("One.Piece.S01E1015.mkv") is True
+
     def test_separated_season_and_episode(self):
         assert is_tv_show("Show.S01.E02.mkv") is True
         assert is_tv_show("Show S01 E02.mkv") is True

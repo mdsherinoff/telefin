@@ -145,9 +145,10 @@ def setup_logging(level: str | None = None) -> None:
     )
 
 
-# S01E02, S01.E02, S01 E02, s1e2 -- not preceded by a letter or digit, so
+# S01E02, S01.E02, S01 E02, s1e2, S01E1015 (long-running anime numbers
+# episodes past 999) -- not preceded by a letter or digit, so
 # words like "Fans01e02" don't count.
-_SEASON_EPISODE = re.compile(r"(?<![a-z0-9])s\d{1,2}[ ._-]?e\d{1,3}(?!\d)")
+_SEASON_EPISODE = re.compile(r"(?<![a-z0-9])s\d{1,2}[ ._-]?e\d{1,4}(?!\d)")
 # 1x01 / 12x05, but not resolutions like 1920x1080 or codec tags like
 # DDP5.1x264: the season may not follow a digit, and the episode is exactly
 # two digits not followed by another.
