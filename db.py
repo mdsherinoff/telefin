@@ -285,6 +285,7 @@ class Database:
         status: str | None = None,
         active: bool = False,
         limit: int = 100,
+        offset: int = 0,
     ) -> list[dict]:
         query = "SELECT * FROM downloads"
         params: list = []
@@ -304,8 +305,8 @@ class Database:
         query += (
             " ORDER BY priority DESC, id ASC" if active else " ORDER BY id DESC"
         )
-        query += " LIMIT ?"
-        params.append(limit)
+        query += " LIMIT ? OFFSET ?"
+        params.extend((limit, offset))
 
         cursor = await self._conn.execute(query, params)
         rows = await cursor.fetchall()
@@ -497,5 +498,6 @@ class Database:
             "completed": by_status.get(STATUS_COMPLETED, 0),
             "failed": by_status.get(STATUS_FAILED, 0),
             "active": sum(by_status.get(s, 0) for s in NON_TERMINAL),
+            "total": sum(by_status.values()),
             "total_bytes": total_row["total"] if total_row else 0,
         }

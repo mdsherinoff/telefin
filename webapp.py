@@ -362,13 +362,16 @@ def create_app(
     async def list_downloads(
         _: None = Depends(check_auth),
         filter: str = Query("all"),
-        limit: int = Query(100, le=500),
+        limit: int = Query(100, ge=1, le=500),
+        offset: int = Query(0, ge=0),
     ) -> list[dict]:
+        # offset lets the dashboard page back through long histories a
+        # chunk at a time instead of loading everything at once.
         if filter == "active":
-            return await database.list_downloads(active=True, limit=limit)
+            return await database.list_downloads(active=True, limit=limit, offset=offset)
         if filter in ("all", ""):
-            return await database.list_downloads(limit=limit)
-        return await database.list_downloads(status=filter, limit=limit)
+            return await database.list_downloads(limit=limit, offset=offset)
+        return await database.list_downloads(status=filter, limit=limit, offset=offset)
 
     @app.get("/api/stats")
     async def stats(_: None = Depends(check_auth)) -> dict:
@@ -652,6 +655,9 @@ def create_app(
         # record's download (a skipped duplicate, or a retry that reused it).
         if delete_file and record.get("dest_path") and record.get("owns_file"):
             _remove_file(record["dest_path"])
+
+        # Other open dashboards drop the row too.
+        await bus.publish({"type": "deleted", "id": download_id})
 
         return {"ok": True}
 
