@@ -4,7 +4,6 @@ from utils.telegram_helpers import (
     is_allowed_user,
     is_tv_show,
     make_progress_bar,
-    safe_destination,
     sanitize_filename,
 )
 
@@ -50,33 +49,21 @@ class TestIsTvShow:
     def test_case_insensitive(self):
         assert is_tv_show("show.name.s01e02.MKV") is True
 
+    def test_resolution_is_not_an_episode(self):
+        assert is_tv_show("Movie.2024.1920x1080.mkv") is False
+        assert is_tv_show("Movie.2024.1280x720.mkv") is False
 
-class TestSafeDestination:
-    def test_basic_join(self, tmp_path):
-        safe_name, dest_path = safe_destination(str(tmp_path), "movie.mkv")
-        assert safe_name == "movie.mkv"
-        assert dest_path == str(tmp_path / "movie.mkv")
+    def test_audio_codec_tag_is_not_an_episode(self):
+        assert is_tv_show("Movie.2024.DDP5.1x264.mkv") is False
+        assert is_tv_show("Movie.2024.AAC2.0.x265.mkv") is False
 
-    def test_strips_directory_components(self, tmp_path):
-        safe_name, dest_path = safe_destination(str(tmp_path), "../../movie.mkv")
-        assert "/" not in safe_name
-        assert dest_path == str(tmp_path / safe_name)
+    def test_four_digit_episode(self):
+        assert is_tv_show("One.Piece.S01E1015.mkv") is True
 
-    def test_uniquifies_on_collision(self, tmp_path):
-        (tmp_path / "movie.mkv").write_bytes(b"existing")
-
-        safe_name, dest_path = safe_destination(str(tmp_path), "movie.mkv")
-
-        assert safe_name == "movie (1).mkv"
-        assert dest_path == str(tmp_path / "movie (1).mkv")
-
-    def test_uniquifies_past_multiple_collisions(self, tmp_path):
-        (tmp_path / "movie.mkv").write_bytes(b"a")
-        (tmp_path / "movie (1).mkv").write_bytes(b"b")
-
-        safe_name, _ = safe_destination(str(tmp_path), "movie.mkv")
-
-        assert safe_name == "movie (2).mkv"
+    def test_separated_season_and_episode(self):
+        assert is_tv_show("Show.S01.E02.mkv") is True
+        assert is_tv_show("Show S01 E02.mkv") is True
+        assert is_tv_show("Show.12x05.720p.mkv") is True
 
 
 class TestFormatSize:
@@ -136,3 +123,36 @@ class TestCleanupOrphanedPartials:
         missing = tmp_path / "does-not-exist"
 
         assert cleanup_orphaned_partials([str(missing)]) == 0
+
+
+class TestSetupLoggingFile:
+    def _setup(self, monkeypatch, log_file):
+        import logging
+
+        from utils import telegram_helpers
+
+        monkeypatch.setenv("LOG_FILE", str(log_file))
+        calls = {}
+        monkeypatch.setattr(logging, "basicConfig", lambda **kw: calls.update(kw))
+        telegram_helpers.setup_logging()
+        for handler in calls["handlers"]:
+            if handler is not calls["handlers"][0]:
+                handler.close()
+        return calls["handlers"]
+
+    def test_missing_folder_is_created(self, tmp_path, monkeypatch):
+        log_file = tmp_path / "logs" / "deep" / "telefin.log"
+
+        handlers = self._setup(monkeypatch, log_file)
+
+        assert len(handlers) == 2
+        assert log_file.parent.is_dir()
+
+    def test_unusable_path_falls_back_to_stdout(self, tmp_path, monkeypatch, caplog):
+        blocker = tmp_path / "not-a-folder"
+        blocker.write_text("x")
+
+        handlers = self._setup(monkeypatch, blocker / "telefin.log")
+
+        assert len(handlers) == 1  # stdout only, and no exception
+        assert "logging to stdout only" in caplog.text

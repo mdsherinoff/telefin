@@ -201,3 +201,62 @@ class TestWebSocketAuth:
 
         with client.websocket_connect("/ws"):
             pass
+
+
+class TestLockoutCoversEveryEntryPoint:
+    def test_page_requests_count_toward_lockout(self):
+        client = auth_client()
+
+        for _ in range(MAX_FAILURES):
+            client.get("/", auth=("user", "bad"), follow_redirects=False)
+
+        # Now locked out: even the right password is refused, everywhere.
+        assert client.get("/", auth=("user", "pass"), follow_redirects=False).status_code == 302
+        assert client.get("/api/stats", auth=("user", "pass")).status_code == 429
+
+    def test_websocket_basic_auth_counts_toward_lockout(self):
+        import pytest
+        from starlette.websockets import WebSocketDisconnect
+
+        client = auth_client()
+
+        for _ in range(MAX_FAILURES):
+            with pytest.raises(WebSocketDisconnect):
+                with client.websocket_connect("/ws", headers=_basic("user", "bad")):
+                    pass
+
+        assert client.get("/api/stats", auth=("user", "pass")).status_code == 429
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect("/ws", headers=_basic("user", "pass")):
+                pass
+
+    def test_session_cookie_still_works_during_lockout(self):
+        client = auth_client()
+        client.post("/api/login", json={"username": "user", "password": "pass"})
+
+        for _ in range(MAX_FAILURES):
+            client.post("/api/login", json={"username": "user", "password": "bad"})
+
+        # The client is locked out, yet the cookie still gets in.
+        assert client.post("/api/login", json={"username": "user", "password": "pass"}).status_code == 429
+        assert client.get("/api/config").status_code == 200
+        assert client.get("/", follow_redirects=False).status_code == 200
+        with client.websocket_connect("/ws"):
+            pass
+
+    def test_non_ascii_session_cookie_is_just_unauthenticated(self):
+        client = auth_client()
+        # Raw UTF-8 bytes, as a browser would send them.
+        cookie = {"cookie": f"{SESSION_COOKIE}=9999999999.\u00e9\u00e9".encode()}
+
+        assert client.get("/", headers=cookie, follow_redirects=False).status_code == 302
+        assert client.get("/api/stats", headers=cookie).status_code == 401
+
+    def test_verify_token_rejects_non_ascii_signature(self):
+        assert not verify_token(session_secret("u", "p"), "9999999999.\u00e9")
+
+
+def _basic(user: str, password: str) -> dict:
+    import base64
+    token = base64.b64encode(f"{user}:{password}".encode()).decode()
+    return {"authorization": f"Basic {token}"}

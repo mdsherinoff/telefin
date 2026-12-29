@@ -5,9 +5,10 @@ import os
 import shutil
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from telethon.errors import FloodWaitError
+from telethon.tl.types import MessageEmpty
 
 import db
 from config import Config
@@ -63,17 +64,29 @@ class DownloadQueue:
         self.bus = bus
         self.config = config
 
-        # Entries are (rank, seq, job): promoted jobs (rank 0) run before
-        # normal ones (rank 1); seq keeps FIFO order within a rank.
+        # Entries are (-priority, seq, download_id), so the highest priority
+        # runs first (the order the dashboard shows: priority DESC, id ASC)
+        # and seq keeps FIFO order within a priority. A record has at most
+        # one live entry, the one in _entries with the same seq; older ones
+        # (e.g. left behind by a promote) are skipped when dequeued.
         self._queue: asyncio.PriorityQueue = asyncio.PriorityQueue()
         self._seq = itertools.count()
-        self._pending_jobs: dict[int, Job] = {}
+        self._entries: dict[int, tuple[int, Job]] = {}
+        # Jobs waiting out a retry backoff or Telegram flood wait. The wait
+        # runs as its own task so it doesn't hold a worker.
+        self._delayed: dict[int, tuple[asyncio.Task, Job]] = {}
         self._paused = False
         self._resume_event = asyncio.Event()
         self._resume_event.set()
         self._import_task: asyncio.Task | None = None
         self._workers: list[asyncio.Task] = []
         self._cancel_requested: set[int] = set()
+        # Records a worker is handling, and the subset a cancel can still
+        # take effect on (dropped once the job's outcome is decided: the
+        # finished file is being moved into place, or a failure is being
+        # recorded).
+        self._running: set[int] = set()
+        self._cancellable: set[int] = set()
         self._notify_task: asyncio.Task | None = None
         self._retention_task: asyncio.Task | None = None
 
@@ -104,25 +117,42 @@ class DownloadQueue:
             )
 
     async def stop(self) -> None:
-        for task in self._workers:
+        tasks = [*self._workers, *(task for task, _ in self._delayed.values())]
+        tasks += [
+            t for t in (self._notify_task, self._retention_task, self._import_task)
+            if t
+        ]
+
+        for task in tasks:
             task.cancel()
 
-        if self._notify_task:
-            self._notify_task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._workers.clear()
+        self._delayed.clear()
 
-        if self._retention_task:
-            self._retention_task.cancel()
-
-        if self._import_task:
-            self._import_task.cancel()
-
-    async def enqueue(self, job: Job) -> None:
-        self._put(job)
+    async def enqueue(self, job: Job, priority: int = 0) -> None:
+        self._put(job, priority)
         await self._publish(job.download_id, "queued")
 
-    def _put(self, job: Job, promoted: bool = False) -> None:
-        self._pending_jobs[job.download_id] = job
-        self._queue.put_nowait((0 if promoted else 1, next(self._seq), job))
+    def _put(self, job: Job, priority: int = 0) -> None:
+        # Replaces any earlier entry or pending delayed requeue for the
+        # record, so it is never in the queue twice.
+        delayed = self._delayed.pop(job.download_id, None)
+
+        if delayed and delayed[0] is not asyncio.current_task():
+            delayed[0].cancel()
+
+        seq = next(self._seq)
+        self._entries[job.download_id] = (seq, job)
+        self._queue.put_nowait((-priority, seq, job.download_id))
+
+    def forget(self, download_id: int) -> None:
+        # The record was deleted: drop its queue entry and any delayed retry.
+        self._entries.pop(download_id, None)
+        delayed = self._delayed.pop(download_id, None)
+
+        if delayed:
+            delayed[0].cancel()
 
     # pause / schedule
     @property
@@ -164,53 +194,57 @@ class DownloadQueue:
 
         loop.create_task(self.bus.publish({"type": "queue", **self.state()}))
 
+    def _allowed(self) -> bool:
+        return not self._paused and self.in_download_window()
+
     async def _wait_until_allowed(self) -> None:
-        while self._paused or not self.in_download_window():
+        while not self._allowed():
             if self._paused:
                 await self._resume_event.wait()
             else:
                 await asyncio.sleep(GATE_POLL_SECONDS)
 
     async def promote(self, download_id: int) -> bool:
-        # Moves a queued download to the front. The original queue entry is
-        # left in place and skipped later by _process, which only runs jobs
-        # that are still STATUS_QUEUED.
+        # Moves a queued download to the front by giving it a priority above
+        # every other record and re-adding it at that priority. Its previous
+        # entry goes stale; a pending delayed retry is replaced and runs now.
         record = await self.db.get_download(download_id)
 
         if not record or record["status"] != db.STATUS_QUEUED:
             return False
 
         await self.db.promote_download(download_id)
-        job = self._pending_jobs.get(download_id) or Job(download_id)
-        self._put(job, promoted=True)
+        record = await self.db.get_download(download_id)
+        current = self._entries.get(download_id) or self._delayed.get(download_id)
+        job = current[1] if current else Job(download_id)
+        self._put(job, record["priority"])
         await self._publish(download_id, "queued")
         return True
 
-    def cancel(self, download_id: int) -> None:
-        # Interrupts an in-flight download_media() call by having the
-        # progress callback raise on its next tick. _run_worker persists
-        # the resulting status once the download actually aborts.
-        self._cancel_requested.add(download_id)
-
-    async def cancel_queued(self, download_id: int) -> bool:
-        # Cancels a job that hasn't started downloading yet, preserving its
-        # history (unlike delete, which removes the row entirely). Marking
-        # it here relies on _process re-checking the status is still QUEUED
-        # once dequeued, so the stale Job sitting in self._queue is skipped
-        # rather than processed.
-        record = await self.db.get_download(download_id)
-
-        if not record or record["status"] != db.STATUS_QUEUED:
+    def cancel(self, download_id: int) -> bool:
+        # Interrupts an in-flight download: the progress callback raises on
+        # its next tick, and a download that ends any other way first is
+        # recorded as cancelled too. Returns False when no worker is
+        # running the record (anymore), so a cancel can't linger and hit a
+        # later retry of it.
+        if download_id not in self._cancellable:
             return False
 
-        await self.db.update_download(
-            download_id,
-            status=db.STATUS_CANCELLED,
-            error="Cancelled by user",
-            completed_at=_now_iso(),
-        )
-        await self._publish(download_id, "cancelled")
+        self._cancel_requested.add(download_id)
         return True
+
+    async def cancel_queued(self, download_id: int) -> bool:
+        # Cancels a job that hasn't started downloading yet (including one
+        # waiting out a retry delay), preserving its history (unlike delete,
+        # which removes the row entirely). The status change is conditional,
+        # so it can't race a worker claiming the record; if a worker won,
+        # the cancel goes to the running download instead.
+        if await self.db.cancel_if_queued(download_id, error="Cancelled by user"):
+            self.forget(download_id)
+            await self._publish(download_id, "cancelled")
+            return True
+
+        return self.cancel(download_id)
 
     async def renotify(self, download_id: int) -> str:
         # The Sonarr/Radarr scan command is fire-and-forget: if the title
@@ -236,9 +270,14 @@ class DownloadQueue:
                 "(already imported, or removed)"
             )
 
+        if await self.db.file_owner(dest_path) != download_id:
+            raise ValueError(
+                "The file at this path now belongs to another download"
+            )
+
         arr_result = await self._trigger_arr(record["media_type"], dest_path)
         await self.db.update_download(
-            download_id, arr_result=arr_result, import_status="pending"
+            download_id, arr_result=arr_result, import_status=db.IMPORT_PENDING
         )
         await self._publish(download_id, "completed")
         return arr_result
@@ -264,7 +303,9 @@ class DownloadQueue:
             r for r in records
             if r["dest_path"]
             and os.path.exists(r["dest_path"])
-            and r.get("import_status") != "imported"
+            and r.get("import_status") != db.IMPORT_CONFIRMED
+            # A file another record wrote there later is that record's.
+            and await self.db.file_owner(r["dest_path"]) == r["id"]
         ]
 
         if not pending:
@@ -281,7 +322,7 @@ class DownloadQueue:
                     record["media_type"], record["dest_path"]
                 )
                 await self.db.update_download(
-                    record["id"], arr_result=arr_result, import_status="pending"
+                    record["id"], arr_result=arr_result, import_status=db.IMPORT_PENDING
                 )
                 await self._publish(record["id"], "completed")
             except Exception as e:
@@ -298,16 +339,25 @@ class DownloadQueue:
                 logger.exception("Import status sweep failed")
 
     async def _check_imports(self) -> None:
-        # A completed download is "imported" once Sonarr/Radarr report it in
-        # their history (covers copy/hardlink imports that leave the file in
-        # place) or the file has left dest_path (a plain move).
+        # Confirmed "imported" means Sonarr/Radarr's history shows the path
+        # imported after this record's file was written there (an older
+        # entry for the same path is an earlier file's import); that is
+        # final. "moved" only means this record's file has left dest_path,
+        # which an unmounted drive (often still an empty mount point) looks
+        # like too, so it goes back to "pending" if the file reappears --
+        # but only for the record that owns the file: a different record's
+        # new file at the same path doesn't make an old one pending again.
+        # When the download directory itself is missing, nothing is known
+        # and the status is left alone.
         records = await self.db.list_downloads(status=db.STATUS_COMPLETED, limit=1000)
-        waiting = [r for r in records if r.get("import_status") != "imported"]
+        waiting = [
+            r for r in records if r.get("import_status") != db.IMPORT_CONFIRMED
+        ]
 
         if not waiting:
             return
 
-        history: dict[str, set[str] | None] = {}
+        history: dict[str, dict | None] = {}
 
         for record in waiting:
             media_type = record["media_type"]
@@ -320,14 +370,24 @@ class DownloadQueue:
 
                 history[media_type] = await fetch_imported_paths(url, key)
 
-            imported_paths = history[media_type]
+            imported = history[media_type]
             dest_path = record["dest_path"]
-            imported = (
-                (imported_paths is not None and dest_path in imported_paths)
-                or not dest_path
-                or not os.path.exists(dest_path)
-            )
-            new_status = "imported" if imported else "pending"
+
+            if imported and dest_path in imported and _imported_after_write(
+                imported[dest_path], record,
+            ):
+                new_status = db.IMPORT_CONFIRMED
+            elif not dest_path:
+                new_status = db.IMPORT_MOVED
+            elif not os.path.isdir(os.path.dirname(dest_path)):
+                continue
+            elif (
+                os.path.exists(dest_path)
+                and await self.db.file_owner(dest_path) == record["id"]
+            ):
+                new_status = db.IMPORT_PENDING
+            else:
+                new_status = db.IMPORT_MOVED
 
             if new_status != record.get("import_status"):
                 await self.db.update_download(record["id"], import_status=new_status)
@@ -353,16 +413,54 @@ class DownloadQueue:
     async def _run_worker(self, index: int) -> None:
         while True:
             await self._wait_until_allowed()
-            _, _, job = await self._queue.get()
-
-            if self._pending_jobs.get(job.download_id) is job:
-                del self._pending_jobs[job.download_id]
+            entry = await self._queue.get()
 
             try:
-                await self._process(job)
-            except asyncio.CancelledError:
-                raise
-            except DownloadCancelled:
+                _, seq, download_id = entry
+                current = self._entries.get(download_id)
+
+                if current is None or current[0] != seq:
+                    continue  # superseded (promoted, cancelled or deleted)
+
+                if not self._allowed():
+                    # Paused, or the window closed, while this worker sat
+                    # in get(). Put the same entry back (it keeps its place)
+                    # and wait for the gate again instead of starting it.
+                    self._queue.put_nowait(entry)
+                    continue
+
+                del self._entries[download_id]
+                await self._run_job(index, current[1])
+            finally:
+                self._queue.task_done()
+
+    async def _run_job(self, index: int, job: Job) -> None:
+        self._running.add(job.download_id)
+        self._cancellable.add(job.download_id)
+
+        try:
+            await self._process(job)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            # A cancel requested mid-download wins over whatever else ended
+            # it (e.g. a network error before the next progress tick).
+            if job.download_id in self._cancel_requested:
+                e = DownloadCancelled(f"Download {job.download_id} cancelled")
+            # Decided: a cancel arriving from here on would be ignored (the
+            # job may be about to go back into the queue), so refuse it
+            # instead. Once the record is queued again, cancelling it works
+            # the normal way.
+            self._cancellable.discard(job.download_id)
+            await self._record_failure(index, job, e)
+        finally:
+            self._running.discard(job.download_id)
+            self._cancellable.discard(job.download_id)
+            self._cancel_requested.discard(job.download_id)
+
+    async def _record_failure(self, index: int, job: Job, error: Exception) -> None:
+        try:
+            if isinstance(error, DownloadCancelled):
                 logger.info("Job %s cancelled", job.download_id)
                 await self.db.update_download(
                     job.download_id,
@@ -372,18 +470,26 @@ class DownloadQueue:
                 )
                 await self._publish(job.download_id, "cancelled")
                 await self._edit(job.status_message, "Download cancelled")
-            except FloodWaitError as e:
-                await self._retry_after_flood_wait(job, e)
-            except Exception as e:
-                logger.exception("Worker %d crashed on job %s", index, job)
+            elif isinstance(error, FloodWaitError):
+                await self._retry_after_flood_wait(job, error)
+            else:
+                logger.error(
+                    "Worker %d failed on job %s", index, job, exc_info=error,
+                )
 
                 if job.attempt < self.config.max_download_retries:
-                    await self._retry_after_backoff(job, e)
+                    await self._retry_after_backoff(job, error)
                 else:
-                    await self._fail(job, str(e))
-            finally:
-                self._cancel_requested.discard(job.download_id)
-                self._queue.task_done()
+                    await self._fail(job, str(error))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Recording the outcome failed too (e.g. the database errored).
+            # Log it and keep the worker alive for the next job.
+            logger.exception(
+                "Worker %d could not record the outcome of job %s",
+                index, job.download_id,
+            )
 
     async def _retry_after_backoff(self, job: Job, error: Exception) -> None:
         delay = self.config.retry_backoff_seconds * (2 ** job.attempt)
@@ -395,21 +501,15 @@ class DownloadQueue:
             self.config.max_download_retries, error,
         )
 
-        await self.db.update_download(
-            job.download_id,
-            status=db.STATUS_QUEUED,
+        await self._requeue_after(
+            next_job, delay,
             error=f"Retrying after error: {error}",
+            notice=(
+                f"Download failed, retrying in {delay}s "
+                f"(attempt {next_job.attempt}/{self.config.max_download_retries})\n\n"
+                f"`{error}`"
+            ),
         )
-        await self._publish(job.download_id, "queued")
-        await self._edit(
-            job.status_message,
-            f"Download failed, retrying in {delay}s "
-            f"(attempt {next_job.attempt}/{self.config.max_download_retries})\n\n"
-            f"`{error}`",
-        )
-
-        await asyncio.sleep(delay)
-        self._put(next_job)
 
     async def _retry_after_flood_wait(self, job: Job, error: FloodWaitError) -> None:
         # Telegram tells us exactly how long to back off; this doesn't
@@ -422,19 +522,55 @@ class DownloadQueue:
             job.download_id, delay,
         )
 
-        await self.db.update_download(
-            job.download_id,
-            status=db.STATUS_QUEUED,
+        await self._requeue_after(
+            job, delay,
             error=f"Waiting on Telegram rate limit ({delay}s)",
-        )
-        await self._publish(job.download_id, "queued")
-        await self._edit(
-            job.status_message,
-            f"Telegram rate limit hit, retrying in {delay}s...",
+            notice=f"Telegram rate limit hit, retrying in {delay}s...",
         )
 
+    async def _requeue_after(self, job: Job, delay: float, *, error: str, notice: str) -> None:
+        # Marks the record queued straight away (so cancel and promote work
+        # on it during the wait) and puts the job back after `delay` from a
+        # separate task, leaving this worker free for other jobs.
+        await self.db.update_download(
+            job.download_id, status=db.STATUS_QUEUED, error=error,
+        )
+
+        # Registered right after the status change (no await in between),
+        # so a queued record always has an entry, a delayed requeue or a
+        # worker, and a cancel from now on finds and stops this one.
+        previous = self._delayed.pop(job.download_id, None)
+        if previous:
+            previous[0].cancel()
+
+        task = asyncio.create_task(self._put_later(job, delay))
+        self._delayed[job.download_id] = (task, job)
+
+        await self._publish(job.download_id, "queued")
+        await self._edit(job.status_message, notice)
+
+    async def _put_later(self, job: Job, delay: float) -> None:
         await asyncio.sleep(delay)
-        self._put(job)
+
+        record = await self.db.get_download(job.download_id)
+
+        # Only now leave _delayed, with no await before _put below, so the
+        # record is never queued in the database without a queue entry.
+        current = self._delayed.get(job.download_id)
+        if not current or current[0] is not asyncio.current_task():
+            return  # replaced or cancelled meanwhile
+
+        del self._delayed[job.download_id]
+
+        # Deleted, cancelled or already re-added meanwhile: nothing to do.
+        if (
+            not record
+            or record["status"] != db.STATUS_QUEUED
+            or job.download_id in self._entries
+        ):
+            return
+
+        self._put(job, record.get("priority") or 0)
 
     async def _process(self, job: Job) -> None:
         record = await self.db.get_download(job.download_id)
@@ -443,12 +579,16 @@ class DownloadQueue:
             logger.warning("Job %s has no record, skipping", job.download_id)
             return
 
-        if record["status"] != db.STATUS_QUEUED:
+        # Claim the record atomically: if it was cancelled, or another
+        # worker already started it, the claim fails and the job is dropped.
+        if not await self.db.claim_download(record["id"]):
             logger.info(
                 "Job %s no longer queued (status=%s), skipping",
                 job.download_id, record["status"],
             )
             return
+
+        await self._publish(record["id"], "downloading")
 
         message = await self._resolve_source_message(record)
 
@@ -463,13 +603,6 @@ class DownloadQueue:
             return
 
         status = job.status_message
-        await self.db.update_download(
-            record["id"],
-            status=db.STATUS_DOWNLOADING,
-            started_at=_now_iso(),
-            error=None,
-        )
-        await self._publish(record["id"], "downloading")
         await self._edit(status, f"⬇️ Downloading `{record['filename']}`...")
 
         tracker = _ProgressTracker(self.config.progress_interval)
@@ -481,11 +614,25 @@ class DownloadQueue:
         tmp_path = dest_path + ".part"
 
         try:
-            await self.client.download_media(
+            downloaded = await self.client.download_media(
                 message,
                 file=tmp_path,
                 progress_callback=on_progress,
             )
+            # Telethon returns the path it actually wrote. Paths are unique
+            # per record (see Database.add_forward), so this is
+            # tmp_path; if it ever isn't, move the file that was written.
+            if isinstance(downloaded, str) and downloaded != tmp_path:
+                tmp_path = downloaded
+
+            # Last point a cancel can take effect: one accepted after the
+            # final progress tick still wins. From here on cancel() refuses
+            # (the endpoint answers 409), so an accepted cancel never ends
+            # in a completed download.
+            if record["id"] in self._cancel_requested:
+                raise DownloadCancelled(f"Download {record['id']} cancelled")
+            self._cancellable.discard(record["id"])
+
             os.replace(tmp_path, dest_path)
         except BaseException:
             if os.path.exists(tmp_path):
@@ -493,7 +640,7 @@ class DownloadQueue:
             raise
 
         size = os.path.getsize(dest_path) if os.path.exists(dest_path) else 0
-        await self.db.update_download(
+        await self.db.mark_file_written(
             record["id"],
             status=db.STATUS_IMPORTING,
             downloaded=size,
@@ -507,7 +654,7 @@ class DownloadQueue:
             record["id"],
             status=db.STATUS_COMPLETED,
             arr_result=arr_result,
-            import_status="pending",
+            import_status=db.IMPORT_PENDING,
             completed_at=_now_iso(),
         )
         await self._publish(record["id"], "completed")
@@ -546,21 +693,19 @@ class DownloadQueue:
         return None
 
     async def _resolve_source_message(self, record: dict):
-        # For a fresh forward the message is reachable; for a retry we look it
-        # up again from Telegram, which may fail if the user deleted it.
-        try:
-            return await self.client.get_messages(
-                record["chat_id"],
-                ids=record["message_id"],
-            )
-        except FloodWaitError:
-            # Transient rate limiting, not "message gone" -- let it bubble
-            # up to _run_worker's flood-wait handling instead of failing
-            # the download outright.
-            raise
-        except Exception as e:
-            logger.error("Could not fetch source message: %s", e)
+        # The message, or None if it no longer exists (Telethon returns None,
+        # or MessageEmpty, for a deleted message): only that is a permanent
+        # failure. Errors (no connection, flood wait, server errors) are
+        # raised into the normal retry path.
+        message = await self.client.get_messages(
+            record["chat_id"],
+            ids=record["message_id"],
+        )
+
+        if message is None or isinstance(message, MessageEmpty):
             return None
+
+        return message
 
     async def _on_progress(
         self,
@@ -693,8 +838,40 @@ class _ProgressTracker:
         return max(0.0, self._speed)
 
 
+# How far Sonarr/Radarr's clock may be behind ours when comparing an import
+# time with when the file was written.
+CLOCK_SKEW = timedelta(minutes=2)
+
+
+def _imported_after_write(imported_at: datetime | None, record: dict) -> bool:
+    # A history entry counts for this record only if it is newer than the
+    # record's file (minus some clock skew). An entry without a date can't
+    # be told apart from an earlier import of the same path, so it doesn't
+    # count; the file leaving dest_path still marks the record "moved".
+    written = _parse_iso(record.get("written_at") or record.get("completed_at"))
+
+    if written is None:
+        # No time known for the file at all (written_at is only recorded
+        # from this version on, and completed_at is missing): as before, a
+        # path match is enough.
+        return True
+
+    return imported_at is not None and imported_at >= written - CLOCK_SKEW
+
+
+def _parse_iso(value: str | None) -> datetime | None:
+    if not value:
+        return None
+
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
 def _now_iso() -> str:
-    from datetime import datetime, timezone
     return datetime.now(timezone.utc).isoformat()
 
 

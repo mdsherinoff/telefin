@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 from pathlib import Path
 
 import dotenv
@@ -15,13 +16,12 @@ from fastapi import (
     Query,
     Request,
     WebSocket,
-    WebSocketDisconnect,
 )
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 import db
-from config import ENV_PATH, Config
+from config import DEFAULTS, IN_DOCKER, LOCKED_KEYS, SETTINGS_PATH, Config, make_private
 from db import Database
 from events import EventBus
 from utils import updater
@@ -64,6 +64,88 @@ SETTINGS_NUMERIC_KEYS = {
     "LOG_MAX_BYTES",
     "LOG_BACKUP_COUNT",
 }
+
+
+def _settings_values() -> dict[str, str]:
+    # What the Settings form shows: the value this install will actually use
+    # on its next start. A value saved in the settings file wins, then the
+    # process environment (systemd, or Compose's env_file in Docker), then
+    # the built-in default -- so the form never shows a blank that, saved
+    # back, would silently change behaviour. Locked keys only ever come from
+    # the environment, since the settings file can't change them.
+    saved = dotenv.dotenv_values(SETTINGS_PATH) if SETTINGS_PATH.is_file() else {}
+    values = {}
+
+    for key in SETTINGS_KEYS:
+        if key not in LOCKED_KEYS and key in saved:
+            raw = saved[key]
+        else:
+            raw = os.environ.get(key)
+
+        raw = raw or ""
+        values[key] = raw if raw.strip() else DEFAULTS.get(key, "")
+
+    return values
+
+
+def _consume_result(task: asyncio.Task) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+class _LockedOut(Exception):
+    def __init__(self, wait: int) -> None:
+        super().__init__(wait)
+        self.wait = wait
+
+
+def _saved_settings() -> dict[str, str]:
+    if not SETTINGS_PATH.is_file():
+        return {}
+
+    return {
+        key: value or ""
+        for key, value in dotenv.dotenv_values(SETTINGS_PATH).items()
+        if key not in LOCKED_KEYS
+    }
+
+
+def _startup_problems(changes: dict[str, str]) -> list[str]:
+    # What would stop (or silently weaken) the next start with these
+    # changes applied on top of the current settings file and environment.
+    env = dict(os.environ)
+    env.update(_saved_settings())
+    env.update(changes)
+    config = Config.from_env(env)
+    problems = config.problems(require_users=True)
+
+    if config.auth_half_configured():
+        problems.append(
+            "Set both WEB_USERNAME and WEB_PASSWORD (or neither): with only "
+            "one of them the dashboard has no login at all."
+        )
+
+    return problems
+
+
+def _write_settings(changes: dict[str, str]) -> None:
+    # Docker's settings.env holds API keys and the dashboard password, so it
+    # is created 0600 (never briefly readable) and kept that way. A
+    # bare-metal .env is the user's own file: its mode is left as it was.
+    SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+    if IN_DOCKER:
+        make_private(SETTINGS_PATH)
+        mode = 0o600
+    else:
+        SETTINGS_PATH.touch(exist_ok=True)
+        mode = stat.S_IMODE(SETTINGS_PATH.stat().st_mode)
+
+    for key, value in changes.items():
+        # set_key rewrites through a temporary file; re-apply the mode in
+        # case a python-dotenv version doesn't carry it over.
+        dotenv.set_key(SETTINGS_PATH, key, value)
+        os.chmod(SETTINGS_PATH, mode)
 
 
 def _disk_stats(config: Config) -> list[dict]:
@@ -131,45 +213,52 @@ def create_app(
     def client_key(request: Request) -> str:
         return request.client.host if request.client else "unknown"
 
+    def basic_auth_ok(headers, key: str) -> bool:
+        # Every Basic credential check goes through the login limiter, so
+        # no endpoint (pages, API, WebSocket) can be used to guess the
+        # password faster than the login form. Raises _LockedOut while the
+        # client is locked out; only a valid session cookie gets in then.
+        creds = basic_credentials(headers)
+
+        if not creds:
+            return False
+
+        wait = limiter.retry_after(key)
+
+        if wait:
+            raise _LockedOut(wait)
+
+        if credentials_match(*creds, config.web_username, config.web_password):
+            limiter.reset(key)
+            return True
+
+        limiter.record_failure(key)
+        logger.warning("Failed dashboard login (HTTP Basic) from %s", key)
+        return False
+
     def is_authenticated(request: Request) -> bool:
-        if not auth_enabled:
+        if not auth_enabled or has_session(request.cookies):
             return True
 
-        if has_session(request.cookies):
-            return True
-
-        creds = basic_credentials(request.headers)
-        return bool(creds) and credentials_match(
-            *creds, config.web_username, config.web_password
-        )
+        try:
+            return basic_auth_ok(request.headers, client_key(request))
+        except _LockedOut:
+            return False
 
     def check_auth(request: Request) -> None:
         # No-op when no web credentials are configured (LAN-only use).
         if not auth_enabled or has_session(request.cookies):
             return
 
-        creds = basic_credentials(request.headers)
-
-        if creds:
-            # Wrong Basic credentials count toward the same lockout as the
-            # login form, so the API can't be used to bypass it.
-            key = client_key(request)
-            wait = limiter.retry_after(key)
-
-            if wait:
-                raise HTTPException(
-                    status_code=429,
-                    detail="Too many failed attempts",
-                    headers={"Retry-After": str(wait)},
-                )
-
-            if credentials_match(
-                *creds, config.web_username, config.web_password
-            ):
-                limiter.reset(key)
+        try:
+            if basic_auth_ok(request.headers, client_key(request)):
                 return
-
-            limiter.record_failure(key)
+        except _LockedOut as e:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed attempts",
+                headers={"Retry-After": str(e.wait)},
+            )
 
         # No WWW-Authenticate header: that would make browsers pop up their
         # own sign-in box instead of letting the dashboard redirect to /login.
@@ -182,10 +271,12 @@ def create_app(
         if has_session(websocket.cookies):
             return True
 
-        creds = basic_credentials(websocket.headers)
-        return bool(creds) and credentials_match(
-            *creds, config.web_username, config.web_password
-        )
+        key = websocket.client.host if websocket.client else "unknown"
+
+        try:
+            return basic_auth_ok(websocket.headers, key)
+        except _LockedOut:
+            return False
 
     @app.middleware("http")
     async def revalidate_static_files(request, call_next):
@@ -270,13 +361,16 @@ def create_app(
     async def list_downloads(
         _: None = Depends(check_auth),
         filter: str = Query("all"),
-        limit: int = Query(100, le=500),
+        limit: int = Query(100, ge=1, le=500),
+        offset: int = Query(0, ge=0),
     ) -> list[dict]:
+        # offset lets the dashboard page back through long histories a
+        # chunk at a time instead of loading everything at once.
         if filter == "active":
-            return await database.list_downloads(active=True, limit=limit)
+            return await database.list_downloads(active=True, limit=limit, offset=offset)
         if filter in ("all", ""):
-            return await database.list_downloads(limit=limit)
-        return await database.list_downloads(status=filter, limit=limit)
+            return await database.list_downloads(limit=limit, offset=offset)
+        return await database.list_downloads(status=filter, limit=limit, offset=offset)
 
     @app.get("/api/stats")
     async def stats(_: None = Depends(check_auth)) -> dict:
@@ -299,8 +393,11 @@ def create_app(
 
     @app.get("/api/settings")
     async def get_settings(_: None = Depends(check_auth)) -> dict:
-        values = dotenv.dotenv_values(ENV_PATH)
-        return {key: values.get(key, "") for key in SETTINGS_KEYS}
+        return {
+            "values": _settings_values(),
+            "locked": sorted(LOCKED_KEYS),
+            "path": str(SETTINGS_PATH),
+        }
 
     @app.post("/api/settings")
     async def update_settings(
@@ -313,6 +410,17 @@ def create_app(
             raise HTTPException(
                 status_code=400,
                 detail=f"Unknown setting(s): {', '.join(sorted(unknown))}",
+            )
+
+        locked = LOCKED_KEYS & set(payload)
+
+        if locked:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{', '.join(sorted(locked))} can't be changed here in "
+                    "Docker; set it in docker-compose.yml instead"
+                ),
             )
 
         for key in SETTINGS_NUMERIC_KEYS & set(payload):
@@ -333,8 +441,24 @@ def create_app(
                     detail=f"{key} must be a time like 23:30, got: {value!r}",
                 )
 
-        for key, value in payload.items():
-            dotenv.set_key(ENV_PATH, key, str(value))
+        # Refuse a save that would stop TeleFin from starting. Only problems
+        # this save introduces count, so an install that is already
+        # misconfigured can still be fixed one save at a time.
+        changes = {key: str(value) for key, value in payload.items()}
+        before = set(_startup_problems({}))
+        introduced = [p for p in _startup_problems(changes) if p not in before]
+
+        if introduced:
+            raise HTTPException(
+                status_code=400,
+                detail="Not saved: " + " ".join(introduced),
+            )
+
+        # Only the keys the page sent are written (it sends just the fields
+        # the user changed), so settings the user never touched stay unset
+        # and keep following the defaults.
+        if payload:
+            _write_settings(changes)
 
         logger.info(
             "Settings updated via dashboard: %s (restart required to apply)",
@@ -353,18 +477,32 @@ def create_app(
         if not record:
             raise HTTPException(status_code=404, detail="Not found")
 
-        if record["status"] == db.STATUS_DOWNLOADING:
-            raise HTTPException(status_code=409, detail="Already downloading")
+        if record["status"] in db.NON_TERMINAL:
+            # Still queued (perhaps waiting out a retry delay), downloading
+            # or importing: queueing it again would run it twice.
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot retry a {record['status']} download",
+            )
 
-        await database.update_download(
+        # requeue_download moves the record to a fresh name if its old path
+        # now belongs to another record or file, so a retry can't overwrite
+        # it. It only requeues a finished record (checked under its lock),
+        # so of several retries sent at once only one gets through.
+        requeued = await database.requeue_download(
             download_id,
-            status=db.STATUS_QUEUED,
             error=None,
             downloaded=0,
             arr_result=None,
             started_at=None,
             completed_at=None,
+            import_status=None,
+            priority=0,
         )
+
+        if not requeued:
+            raise HTTPException(status_code=409, detail="Already queued")
+
         await queue.enqueue(Job(download_id, None))
 
         return {"ok": True}
@@ -379,12 +517,14 @@ def create_app(
         if not record:
             raise HTTPException(status_code=404, detail="Not found")
 
-        if record["status"] == db.STATUS_QUEUED:
-            cancelled = await queue.cancel_queued(download_id)
-            if not cancelled:
-                raise HTTPException(status_code=409, detail="No longer queued")
-        elif record["status"] == db.STATUS_DOWNLOADING:
-            queue.cancel(download_id)
+        if record["status"] in (db.STATUS_QUEUED, db.STATUS_DOWNLOADING):
+            # cancel_queued falls through to the running download if a
+            # worker claimed it meanwhile. Too late only once the finished
+            # file is being moved into place.
+            if not await queue.cancel_queued(download_id):
+                raise HTTPException(
+                    status_code=409, detail="Too late to cancel this download",
+                )
         else:
             raise HTTPException(
                 status_code=409,
@@ -515,9 +655,16 @@ def create_app(
             # abort on its next progress tick (it cleans up its own .part
             # file when it does).
             queue.cancel(download_id)
+        else:
+            queue.forget(download_id)
 
-        if delete_file and record.get("dest_path"):
+        # Only a file this record wrote: the same path may hold another
+        # record's download (a skipped duplicate, or a retry that reused it).
+        if delete_file and record.get("dest_path") and record.get("owns_file"):
             _remove_file(record["dest_path"])
+
+        # Other open dashboards drop the row too.
+        await bus.publish({"type": "deleted", "id": download_id})
 
         return {"ok": True}
 
@@ -532,15 +679,30 @@ def create_app(
         await websocket.accept()
         subscriber = bus.subscribe()
 
-        try:
+        async def forward_events() -> None:
             while True:
-                event = await subscriber.get()
-                await websocket.send_json(event)
-        except WebSocketDisconnect:
-            pass
-        except Exception:
-            pass
+                await websocket.send_json(await subscriber.get())
+
+        async def watch_for_close() -> None:
+            # Also returns when the server shuts down: uvicorn closes open
+            # WebSockets then, which arrives here as a disconnect.
+            while (await websocket.receive())["type"] != "websocket.disconnect":
+                pass
+
+        tasks = [
+            asyncio.create_task(forward_events()),
+            asyncio.create_task(watch_for_close()),
+        ]
+
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
+            # Not awaited: this may run while the handler itself is being
+            # cancelled. The callback collects a send error from a closed
+            # socket so it isn't logged as never retrieved.
+            for task in tasks:
+                task.add_done_callback(_consume_result)
+                task.cancel()
             bus.unsubscribe(subscriber)
 
     if WEB_DIR.exists():

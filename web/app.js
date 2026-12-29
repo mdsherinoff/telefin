@@ -1,12 +1,20 @@
 const PAGE_SIZE = 50;
+// History and failed lists load this many rows at a time; older pages are
+// fetched when the pager reaches them.
+const HISTORY_CHUNK = 200;
+// Every queued/downloading/importing record is loaded, up to this many.
+const ACTIVE_LIMIT = 500;
 
 const state = {
   filter: "active",
   query: "",
   page: 1,
-  items: new Map(),    
+  items: new Map(),
   selected: new Set(),
   queue: { paused: false, in_window: true },
+  stats: null,                     // latest /api/stats (server-side counts)
+  loaded: { all: 0, failed: 0 },   // newest rows loaded per paged list
+  window: null,                    // rows fetched for a page past those
 };
 
 const el = (id) => document.getElementById(id);
@@ -147,10 +155,22 @@ function formatDate(iso) {
   });
 }
 
+// Escapes for both element text and quoted attribute values. Quotes matter:
+// filenames and settings land inside title="..." and value="...", where a
+// bare " would end the attribute and let the rest of the string add
+// attributes such as onmouseover.
+const HTML_ESCAPES = {
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+};
+
 function escapeHtml(str) {
-  const div = document.createElement("div");
-  div.textContent = str == null ? "" : String(str);
-  return div.innerHTML;
+  return (str == null ? "" : String(str)).replace(/[&<>"']/g, (c) => HTML_ESCAPES[c]);
+}
+
+// Only http(s) links go into an href; anything else (javascript:, data:)
+// becomes "#". escapeHtml still runs on the result for the attribute.
+function safeUrl(url) {
+  return /^https?:\/\//i.test(String(url || "")) ? String(url) : "#";
 }
 
 // filtering / paging
@@ -176,12 +196,37 @@ function visibleItems() {
     );
 }
 
+// Server-side record count for a list, or null before stats have loaded.
+function serverTotal(filter) {
+  if (!state.stats) return null;
+  if (filter === "active") return state.stats.active;
+  if (filter === "failed") return state.stats.failed;
+  if (filter === "all") return state.stats.total;
+  return null;
+}
+
+// What the pager counts: the server's total, since older rows are only
+// fetched when their page is opened. A search only covers loaded rows.
+function pagerTotal(loadedMatching, total, searching) {
+  if (searching || total == null) return loadedMatching;
+  return Math.max(loadedMatching, total);
+}
+
+function pageCount() {
+  const total = pagerTotal(visibleItems().length, serverTotal(state.filter), !!state.query);
+  return Math.max(1, Math.ceil(total / PAGE_SIZE));
+}
+
 function render() {
   const items = visibleItems();
+  const total = pagerTotal(items.length, serverTotal(state.filter), !!state.query);
 
-  const pages = Math.max(1, Math.ceil(items.length / PAGE_SIZE));
+  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   state.page = Math.min(Math.max(1, state.page), pages);
-  const pageItems = items.slice((state.page - 1) * PAGE_SIZE, state.page * PAGE_SIZE);
+  const win = state.window;
+  const pageItems = win && win.filter === state.filter && win.page === state.page
+    ? win.ids.map((id) => state.items.get(id)).filter((item) => item && matchesFilter(item))
+    : items.slice((state.page - 1) * PAGE_SIZE, state.page * PAGE_SIZE);
 
   // Drop selections that are no longer visible.
   const pageIds = new Set(pageItems.map((i) => i.id));
@@ -209,7 +254,7 @@ function render() {
   for (const item of pageItems) tbody.appendChild(renderRow(item));
 
   el("pager-label").textContent = `${state.page} / ${pages}`;
-  el("pager-total").textContent = `Total records: ${items.length}`;
+  el("pager-total").textContent = `Total records: ${total}`;
   document.querySelectorAll(".pager-btn").forEach((btn) => {
     const dir = btn.dataset.page;
     btn.disabled = (dir === "first" || dir === "prev")
@@ -273,7 +318,7 @@ function renderRow(item) {
   const row = document.createElement("tr");
   row.dataset.id = item.id;
 
-  const statusClass = `status-${item.status}`;
+  const statusClass = `status-${escapeHtml(item.status)}`;
   const icon =
     `<span class="${statusClass}" title="${escapeHtml(statusTitle(item))}">` +
     `${ICONS[item.status] || ""}</span>`;
@@ -345,9 +390,16 @@ function renderRow(item) {
 
 function importTag(item) {
   if (item.status !== "completed" || !item.import_status) return "";
-  return item.import_status === "imported"
-    ? ` <span class="tag tag-imported" title="Sonarr/Radarr imported this file">Imported</span>`
-    : ` <span class="tag tag-pending" title="Waiting for Sonarr/Radarr to import this file">Awaiting import</span>`;
+  // "moved" is inferred from the file leaving the download folder (it
+  // flips back if the file reappears, e.g. a drive was remounted);
+  // "imported" is confirmed by Sonarr/Radarr's history.
+  if (item.import_status === "imported") {
+    return ` <span class="tag tag-imported" title="Sonarr/Radarr imported this file">Imported</span>`;
+  }
+  if (item.import_status === "moved") {
+    return ` <span class="tag tag-imported" title="The file has left the download folder (most likely imported)">Imported</span>`;
+  }
+  return ` <span class="tag tag-pending" title="Waiting for Sonarr/Radarr to import this file">Awaiting import</span>`;
 }
 
 function statusTitle(item) {
@@ -376,11 +428,16 @@ function renderActions(item) {
 }
 
 function renderCounts() {
+  // Server counts when known: loaded rows are only part of a long history.
   let active = 0;
   let failed = 0;
   for (const item of state.items.values()) {
     if (["queued", "downloading", "importing"].includes(item.status)) active++;
     else if (item.status === "failed") failed++;
+  }
+  if (state.stats) {
+    active = state.stats.active;
+    failed = state.stats.failed;
   }
   setCount("count-active", active);
   setCount("count-failed", failed);
@@ -433,6 +490,8 @@ function toast(message, kind = "ok") {
 async function loadStats() {
   const res = await fetch("/api/stats");
   const s = await res.json();
+  state.stats = s;
+  render();
   el("stat-active").textContent = s.active;
   el("stat-completed").textContent = s.completed;
   el("stat-failed").textContent = s.failed;
@@ -472,29 +531,42 @@ async function loadConfig() {
 
 // settings
 
-function renderSettingsField(field, value) {
-  const help = field.help ? `<div class="field-help">${escapeHtml(field.help)}</div>` : "";
+function renderSettingsField(field, value, locked) {
+  // Locked fields (SESSION_NAME, DB_PATH, WEB_HOST, WEB_PORT in Docker) are
+  // set by the container; show them, but read-only.
+  const helpText = locked
+    ? "Set by the container (docker-compose.yml); can't be changed here."
+    : field.help;
+  const help = helpText ? `<div class="field-help">${escapeHtml(helpText)}</div>` : "";
+  const disabled = locked ? "disabled" : "";
 
   if (field.type === "checkbox") {
     const checked = TRUE_VALUES.has(String(value).toLowerCase()) ? "checked" : "";
     return `
       <div class="field-row field-row-checkbox">
         <label class="field-label">
-          <input type="checkbox" data-key="${field.key}" ${checked} />
+          <input type="checkbox" data-key="${field.key}" ${checked} ${disabled} />
           ${escapeHtml(field.label)}
         </label>
       </div>`;
   }
 
   if (field.type === "select") {
-    const opts = field.options
-      .map((o) => `<option value="${o}" ${o === value ? "selected" : ""}>${o}</option>`)
+    // Match case-insensitively, and keep an unexpected value as its own
+    // option, so the select shows what is really set instead of silently
+    // falling back to its first option.
+    const current = String(value).toUpperCase();
+    const options = field.options.includes(current) || !current
+      ? field.options
+      : [...field.options, String(value)];
+    const opts = options
+      .map((o) => `<option value="${escapeHtml(o)}" ${o.toUpperCase() === current ? "selected" : ""}>${escapeHtml(o)}</option>`)
       .join("");
     return `
       <div class="field-row">
         <label class="field-label">${escapeHtml(field.label)}</label>
         <div class="field-control">
-          <select data-key="${field.key}">${opts}</select>
+          <select data-key="${field.key}" ${disabled}>${opts}</select>
           ${help}
         </div>
       </div>`;
@@ -506,7 +578,7 @@ function renderSettingsField(field, value) {
         <label class="field-label">${escapeHtml(field.label)}</label>
         <div class="field-control">
           <div class="field-control-password">
-            <input type="password" data-key="${field.key}" value="${escapeHtml(value)}" autocomplete="off" />
+            <input type="password" data-key="${field.key}" value="${escapeHtml(value)}" autocomplete="off" ${disabled} />
             <button type="button" class="field-reveal" data-reveal="${field.key}" title="Show/hide">${ICONS.eye}</button>
           </div>
           ${help}
@@ -518,20 +590,21 @@ function renderSettingsField(field, value) {
     <div class="field-row">
       <label class="field-label">${escapeHtml(field.label)}</label>
       <div class="field-control">
-        <input type="text" data-key="${field.key}" value="${escapeHtml(value)}" autocomplete="off" />
+        <input type="text" data-key="${field.key}" value="${escapeHtml(value)}" autocomplete="off" ${disabled} />
         ${help}
       </div>
     </div>`;
 }
 
-function renderSettingsForm(values) {
+function renderSettingsForm(values, locked) {
+  const field = (f) => renderSettingsField(f, values[f.key] ?? "", locked.has(f.key));
   el("settings-basic").innerHTML = SETTINGS_SCHEMA
     .filter((f) => f.group === "basic")
-    .map((f) => renderSettingsField(f, values[f.key] ?? ""))
+    .map(field)
     .join("");
   el("settings-advanced").innerHTML = SETTINGS_SCHEMA
     .filter((f) => f.group === "advanced")
-    .map((f) => renderSettingsField(f, values[f.key] ?? ""))
+    .map(field)
     .join("");
 
   document.querySelectorAll(".field-reveal").forEach((btn) => {
@@ -546,34 +619,53 @@ function renderSettingsForm(values) {
 
 async function loadSettings() {
   const res = await fetch("/api/settings");
-  const values = await res.json();
-  renderSettingsForm(values);
+  const body = await res.json();
+  renderSettingsForm(body.values || {}, new Set(body.locked || []));
+  state.settingsInitial = readSettingsForm();
   el("settings-restart-banner").hidden = true;
 }
 
-function collectSettingsPayload() {
-  const payload = {};
+// Current value of every editable control, as the string that would be
+// saved. Disabled (locked) controls are left out.
+function readSettingsForm() {
+  const values = {};
   for (const field of SETTINGS_SCHEMA) {
-    if (field.type === "checkbox") {
-      const input = document.querySelector(`input[data-key="${field.key}"]`);
-      payload[field.key] = input.checked ? "true" : "false";
-      continue;
-    }
     const input = document.querySelector(`[data-key="${field.key}"]`);
-    if (input) payload[field.key] = input.value;
+    if (!input || input.disabled) continue;
+    values[field.key] = field.type === "checkbox"
+      ? (input.checked ? "true" : "false")
+      : input.value;
+  }
+  return values;
+}
+
+// Only fields the user changed since the form loaded. Sending everything
+// would write every unset setting into the file -- blanks and all -- and
+// pin it there even when the user never touched it.
+function collectSettingsPayload() {
+  const initial = state.settingsInitial || {};
+  const payload = {};
+  for (const [key, value] of Object.entries(readSettingsForm())) {
+    if (value !== initial[key]) payload[key] = value;
   }
   return payload;
 }
 
 async function saveSettings() {
+  const payload = collectSettingsPayload();
+  if (!Object.keys(payload).length) {
+    toast("No changes to save");
+    return;
+  }
   try {
     const res = await fetch("/api/settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(collectSettingsPayload()),
+      body: JSON.stringify(payload),
     });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(body.detail || "Save failed");
+    Object.assign(state.settingsInitial, payload);
     el("settings-restart-banner").hidden = false;
     toast("Settings saved");
   } catch (e) {
@@ -680,7 +772,7 @@ function renderUpdates(u) {
   el("update-releases").innerHTML = u.releases.map((r) => `
     <div class="release">
       <div class="release-head">
-        <a href="${escapeHtml(r.url || "#")}" target="_blank" rel="noopener">${escapeHtml(r.version)}</a>
+        <a href="${escapeHtml(safeUrl(r.url))}" target="_blank" rel="noopener">${escapeHtml(r.version)}</a>
         ${r.version === u.current ? `<span class="tag tag-imported">Current</span>` : ""}
         <span class="release-date">${r.date ? formatDate(r.date) : ""}</span>
       </div>
@@ -716,12 +808,50 @@ async function installUpdate(version) {
 
 // data
 
+async function fetchRows(filter, limit, offset = 0) {
+  const res = await fetch(`/api/downloads?filter=${filter}&limit=${limit}&offset=${offset}`);
+  if (!res.ok) throw new Error("Could not load downloads");
+  return res.json();
+}
+
+// Active records in full, plus the newest chunk of the failed list and of
+// history; older pages are fetched when opened (loadPage).
 async function loadItems() {
-  const res = await fetch("/api/downloads?filter=all&limit=200");
-  const rows = await res.json();
+  const [active, failed, recent] = await Promise.all([
+    fetchRows("active", ACTIVE_LIMIT),
+    fetchRows("failed", HISTORY_CHUNK),
+    fetchRows("all", HISTORY_CHUNK),
+  ]);
   state.items.clear();
-  for (const row of rows) state.items.set(row.id, row);
+  for (const row of [...recent, ...failed, ...active]) state.items.set(row.id, row);
+  state.loaded = { all: recent.length, failed: failed.length };
+  await loadPage();  // re-fetch an older page that is open
   render();
+}
+
+// Index range of the rows a page shows, and whether they still have to be
+// fetched: they lie beyond the newest rows loaded up front, and that first
+// load was cut off at HISTORY_CHUNK (a shorter list was loaded whole). Only
+// history and failed are paged from the server; a search covers loaded
+// rows only.
+function pageWindow(filter, page, loaded, searching) {
+  const start = (page - 1) * PAGE_SIZE;
+  const fetch = !searching && filter in loaded
+    && loaded[filter] >= HISTORY_CHUNK
+    && start + PAGE_SIZE > loaded[filter];
+  return { start, fetch };
+}
+
+// Fetches just the rows of the current page when it lies beyond what was
+// loaded, so jumping to the last page of a long history is one request.
+async function loadPage() {
+  state.window = null;
+  const { start, fetch } = pageWindow(state.filter, state.page, state.loaded, !!state.query);
+  if (!fetch) return;
+  const rows = await fetchRows(state.filter, PAGE_SIZE, start);
+  // Rows already known may be newer (live updates); keep those.
+  for (const row of rows) if (!state.items.has(row.id)) state.items.set(row.id, row);
+  state.window = { filter: state.filter, page: state.page, ids: rows.map((r) => r.id) };
 }
 
 async function refresh() {
@@ -870,6 +1000,35 @@ async function cancelSelected() {
 
 // live socket
 
+// Applies one live event to state. Returns what needs redrawing: "all",
+// "queue", "progress" or "" (nothing).
+function applyEvent(msg) {
+  if (msg.type === "status" && msg.download) {
+    state.items.set(msg.download.id, msg.download);
+    return "all";
+  }
+  if (msg.type === "deleted") {
+    state.items.delete(msg.id);
+    state.selected.delete(msg.id);
+    return "all";
+  }
+  if (msg.type === "queue") {
+    state.queue = msg;
+    return "queue";
+  }
+  if (msg.type === "progress") {
+    const item = state.items.get(msg.id);
+    if (!item) return "";
+    item.downloaded = msg.downloaded;
+    item.size = msg.size || item.size;
+    item.speed = msg.speed;
+    return "progress";
+  }
+  return "";
+}
+
+let wasConnected = false;
+
 function connect() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const ws = new WebSocket(`${proto}://${location.host}/ws`);
@@ -878,6 +1037,9 @@ function connect() {
   ws.onopen = () => {
     conn.className = "conn online";
     el("conn-label").textContent = "live";
+    // Events sent while disconnected are lost: reload everything.
+    if (wasConnected) refresh();
+    wasConnected = true;
   };
 
   ws.onclose = () => {
@@ -888,21 +1050,14 @@ function connect() {
 
   ws.onmessage = (evt) => {
     const msg = JSON.parse(evt.data);
-    if (msg.type === "status" && msg.download) {
-      state.items.set(msg.download.id, msg.download);
+    const redraw = applyEvent(msg);
+    if (redraw === "all") {
       render();
       loadStats();
-    } else if (msg.type === "queue") {
-      state.queue = msg;
+    } else if (redraw === "queue") {
       renderQueueState();
-    } else if (msg.type === "progress") {
-      const item = state.items.get(msg.id);
-      if (item) {
-        item.downloaded = msg.downloaded;
-        item.size = msg.size || item.size;
-        item.speed = msg.speed;
-        updateProgress(item);
-      }
+    } else if (redraw === "progress") {
+      updateProgress(state.items.get(msg.id));
     }
   };
 }
@@ -976,15 +1131,20 @@ el("btn-remove-selected").onclick = () => removeSelected();
 el("btn-cancel-selected").onclick = () => cancelSelected();
 
 document.querySelectorAll(".pager-btn").forEach((btn) => {
-  btn.onclick = () => {
-    const items = visibleItems();
-    const pages = Math.max(1, Math.ceil(items.length / PAGE_SIZE));
+  btn.onclick = async () => {
+    const pages = pageCount();
     const dir = btn.dataset.page;
     if (dir === "first") state.page = 1;
     if (dir === "prev") state.page -= 1;
     if (dir === "next") state.page += 1;
     if (dir === "last") state.page = pages;
     state.selected.clear();
+    state.page = Math.min(Math.max(1, state.page), pages);
+    try {
+      await loadPage();
+    } catch {
+      toast("Could not load older downloads", "error");
+    }
     render();
   };
 });

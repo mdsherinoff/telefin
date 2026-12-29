@@ -23,15 +23,15 @@ So, this project uses a **userbot**; a script that logs into your personal Teleg
 - **Settings page in the dashboard** — reconfigure Sonarr/Radarr, watch chat, download directories, retry/notify/retention tuning and more without SSH-ing in to edit `.env` by hand
 - **Separate movie/TV download directories** (optional) — point each at a different drive/mount so imports are an instant same-disk rename instead of a slow cross-disk copy
 - **SQLite history** — every download is recorded; survives restarts
-- **Duplicate detection** — a file you already downloaded is skipped (aware of movies vs. TV, so same-named files of different types never collide)
-- **Crash-safe** — downloads interrupted by a restart are marked failed and can be retried from the dashboard; orphaned partial downloads are swept on startup
+- **Duplicate detection** — a file you already downloaded (or that is already in the queue) is skipped, matched on name and size and aware of movies vs. TV; different files that share a name both download, side by side as `name.mp4` and `name (1).mp4`
+- **Crash-safe** — after a restart, queued files resume in order; a download that was mid-transfer is marked failed and can be retried from the dashboard; one that had finished but not yet been handed to Sonarr/Radarr is marked completed; orphaned partial downloads are swept on startup
 - **Automatic retry** with backoff on transient failures, including Telegram rate-limit (flood-wait) handling
 - **Periodic re-notify** — if Sonarr/Radarr didn't pick up a completed download (e.g. it wasn't requested through Seerr/Overseerr), TeleFin automatically re-announces it on an interval, plus a manual "notify" button per item
 - **Optional history retention** — auto-delete old completed/failed records after N days
 - **Per-drive disk space** shown right in the dashboard sidebar
 - **Pause / resume and priority** — pause the queue from the dashboard, or move a queued item to the top
 - **Download window and speed limit** — only start downloads during set hours (e.g. overnight) and cap bandwidth per download
-- **Import status** — completed downloads show *Imported* or *Awaiting import*, confirmed against Sonarr/Radarr's history
+- **Import status** — completed downloads show *Imported* or *Awaiting import*, confirmed against Sonarr/Radarr's history (or inferred from the file leaving the download folder, which is re-checked if the file reappears, e.g. after a drive is remounted)
 - **Login page** — set `WEB_USERNAME`/`WEB_PASSWORD` for a Sonarr-style sign-in with a session cookie, Sign out button and lockout after repeated failed attempts
 - **Updates page** (System → Updates) — current version, release notes and an update badge; one-click install for git/systemd installs, copy-paste command for Docker
 - Restricts downloads to allowed Telegram user IDs
@@ -113,6 +113,17 @@ The session file and SQLite database are stored on the `./config` volume, so
 they survive rebuilds. You don't set `SESSION_NAME`/`DB_PATH` for Docker —
 Compose points them at `/config` automatically.
 
+Changes made later on the dashboard's **Settings** page are saved to
+`./config/settings.env` (on the volume, so they survive `docker compose up
+--build` and container recreation), not to `.env`. At startup, a value in
+`settings.env` **wins** over the same value from `.env`/Compose. Without a
+`settings.env` (the default), the container uses `.env` and Compose exactly
+as before. To undo a dashboard change, delete its line from
+`./config/settings.env` (or the whole file) and restart. `SESSION_NAME`,
+`DB_PATH`, `WEB_HOST` and `WEB_PORT` are fixed by the container and shown
+read-only on the Settings page; change `WEB_PORT` in `docker-compose.yml`
+(together with the port mapping) if you need to.
+
 ### 2. One-time Telegram login
 
 Telethon needs an interactive login once to create the session file. Run the
@@ -139,9 +150,12 @@ Docker Hub image, run `docker compose pull && docker compose up -d`. (A
 container can't safely replace itself, so Docker installs update this way.)
 Local `build: .` images report their version as `dev` and can't be compared.
 
-On a bare-metal install the Updates page has an **Install** button: it checks
-out the release tag, installs requirements and restarts, rolling back if
-anything fails. It's only offered when `WEB_USERNAME`/`WEB_PASSWORD` are set,
+On a bare-metal install the Updates page has an **Install** button: it
+fast-forwards your branch to the release tag (so a later `git pull` still
+works), installs that release's requirements and restarts, rolling back the
+code and the previous requirements if anything fails. It never discards
+commits: if your branch has commits that aren't in the release, it refuses
+and you update with git instead. It's only offered when `WEB_USERNAME`/`WEB_PASSWORD` are set,
 and it waits until no downloads are active. Set `UPDATE_CHECK=false` to stop
 TeleFin contacting GitHub.
 
@@ -376,10 +390,31 @@ and the Telegram login prompt (phone number, confirmation code) only works
 in a terminal. Everything else, once TeleFin is running for the first time,
 is fair game from this page.
 
-**Changes require a restart.** Saving writes straight to `.env`, but nothing
-hot-reloads — the page tells you this after saving. Restart the same way you
-would after any other config change (see [Updating](#updating) below for the
-exact commands).
+The page shows the value each setting will actually use, including the
+built-in default for anything you never set. Saving writes **only the fields
+you changed**, so untouched settings keep following their defaults. Clearing
+an optional field (an API key, `DOWNLOAD_DIR_TV`, `LOG_FILE`, …) saves it as
+blank, which turns it off; a blank required setting (such as `SESSION_NAME`
+or `DB_PATH`) falls back to its default.
+
+**Saves are checked first.** A save that would stop TeleFin from starting
+(missing Telegram credentials or `ALLOWED_USERS`, only one end of the
+download window, a `WEB_PORT` outside 1–65535) or would switch the login off
+by leaving only one of `WEB_USERNAME`/`WEB_PASSWORD` set is refused with the
+reason, and nothing is written. If the configuration already has such a
+problem, saves that don't add a new one still go through, so you can fix it
+one field at a time. In Docker, `settings.env` is created readable by its
+owner only (mode 600), since it holds API keys and the dashboard password.
+
+**Where it saves:** on a bare-metal install, straight to `.env` beside
+`config.py` (values set in the process environment, e.g. by systemd, still
+take precedence there, as they always have). In Docker, to
+`./config/settings.env`, which takes precedence over `.env`/Compose — see
+[Running with Docker](#running-with-docker-recommended).
+
+**Changes require a restart.** Nothing hot-reloads — the page tells you
+this after saving. Restart the same way you would after any other config
+change (see [Updating](#updating) below for the exact commands).
 
 ---
 
@@ -466,10 +501,12 @@ The.Movie.2024.mkv      ← treated as movie
 
 ## Updating
 
-Updates never touch your data: the `.env`, the Telegram session file, and the
-SQLite database are all gitignored (and on the `./config` volume in Docker),
-so they survive every update. The database schema is unchanged between
-versions — no migration steps needed.
+Updates never touch your data: the `.env`, the Telegram session file, the
+SQLite database and Docker's `settings.env` are all gitignored (and on the
+`./config` volume in Docker),
+so they survive every update. When a new version needs new database
+columns, TeleFin adds them automatically on its first start — no migration
+steps needed.
 
 ### Docker
 
@@ -501,6 +538,10 @@ Notes:
   don't require service file changes. (Only replace it if your paths changed.)
 - If `git pull` complains about local changes you made on the server, stash
   them first with `git stash`, pull, then `git stash pop`.
+- If `git pull` says *You are not currently on a branch*, an older version's
+  dashboard update left the checkout on a release tag. Run
+  `git checkout main` first (or just use the dashboard's Install button once,
+  which moves you back onto `main`).
 - Hard-refresh the dashboard afterwards (**Ctrl+Shift+R** / **Cmd+Shift+R**)
   so your browser drops the cached old CSS/JS.
 

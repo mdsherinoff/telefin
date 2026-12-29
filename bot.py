@@ -9,7 +9,7 @@ from worker import DownloadQueue, Job
 from utils.telegram_helpers import (
     detect_media_type,
     is_allowed_user,
-    safe_destination,
+    sanitize_filename,
 )
 
 logger = logging.getLogger(__name__)
@@ -60,58 +60,58 @@ def register_handlers(
         extension = Path(filename).suffix.lower()
 
         if extension not in config.allowed_extensions:
-            await event.reply(
+            await _reply(
+                event,
                 f"Unsupported file type: `{extension}`\n\n"
                 f"Allowed: {', '.join(sorted(config.allowed_extensions))}",
-                parse_mode="md",
             )
             return
 
         media_type = detect_media_type(filename)
         download_dir = config.download_dir_for(media_type)
-        safe_name, dest_path = safe_destination(download_dir, filename)
         size = _document_size(event.message)
 
-        # Skip duplicates
-        duplicate = await database.find_completed_duplicate(safe_name, size, media_type)
-
-        if duplicate:
-            await database.create_download(
-                filename=filename,
-                safe_filename=safe_name,
-                media_type=media_type,
-                dest_path=dest_path,
-                sender_id=sender.id,
-                chat_id=event.chat_id,
-                message_id=event.message.id,
-                status=db.STATUS_SKIPPED,
-                size=size,
-            )
-            await event.reply(
-                f"↩`{filename}` was already downloaded, skipping.",
-                parse_mode="md",
-            )
-            return
-
-        record = await database.create_download(
-            filename=filename,
-            safe_filename=safe_name,
+        # Duplicate check, destination choice and insert happen in one
+        # step: another file forwarded at the same moment may share the
+        # name (see Database.add_forward).
+        record, duplicate = await database.add_forward(
+            download_dir=download_dir,
+            safe_filename=sanitize_filename(Path(filename).name),
+            size=size,
             media_type=media_type,
-            dest_path=dest_path,
+            filename=filename,
             sender_id=sender.id,
             chat_id=event.chat_id,
             message_id=event.message.id,
-            size=size,
         )
 
-        status = await event.reply(
-            f"Queued `{filename}`",
-            parse_mode="md",
-        )
+        if duplicate:
+            state = (
+                "was already downloaded"
+                if duplicate["status"] == db.STATUS_COMPLETED
+                else "is already in the queue"
+            )
+            await _reply(event, f"↩`{filename}` {state}, skipping.")
+            return
 
+        # The record is queued either way: without a status message (the
+        # reply failed) the job just runs without editing one. Skipping the
+        # enqueue would leave the record stuck as "queued" until a restart.
+        status = await _reply(event, f"Queued `{filename}`")
         await queue.enqueue(Job(record["id"], status))
 
     logger.info("Handlers registered on chat(s): %s", config.watch_chats)
+
+async def _reply(event, text: str):
+    # A reply can fail (flood wait, no permission to post in the watched
+    # chat); that must never stop the file being handled. Returns the sent
+    # message, or None.
+    try:
+        return await event.reply(text, parse_mode="md")
+    except Exception as e:
+        logger.warning("Could not reply in chat %s: %s", event.chat_id, e)
+        return None
+
 
 def _document_size(message) -> int:
     media = message.media
