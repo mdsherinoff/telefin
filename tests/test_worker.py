@@ -87,7 +87,7 @@ class TestCancelQueued:
 class TestCancelSignal:
     def test_marks_download_id_for_in_flight_cancellation(self):
         queue, _ = make_queue()
-        queue._running.add(42)
+        queue._cancellable.add(42)
 
         assert queue.cancel(42) is True
         assert 42 in queue._cancel_requested

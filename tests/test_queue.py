@@ -253,6 +253,33 @@ class TestProcess:
         assert delayed == {}
         assert calls == [1]
 
+    def test_cancel_while_a_failure_is_being_recorded_is_refused(self, tmp_path):
+        # Found by test_stress: a cancel accepted after the download failed,
+        # but before the retry was scheduled, was silently ignored and the
+        # file downloaded anyway. Now it is refused (the dashboard says it
+        # is too late) and works again once the record is back in the queue.
+        async def scenario():
+            async with Harness(tmp_path, retry_backoff_seconds=3600) as h:
+                original = h.queue._record_failure
+                answers = []
+
+                async def record_failure(index, job, error):
+                    answers.append(h.queue.cancel(job.download_id))
+                    await original(index, job, error)
+
+                h.queue._record_failure = record_failure
+                h.queue.start()
+                a = await h.add("a.mkv", 1)
+                h.telegram.fail[1] = 1
+                await h.queue.enqueue(Job(a))
+                await until(lambda: a in h.queue._delayed)
+                answers.append(await h.queue.cancel_queued(a))
+                return answers, await h.status(a)
+
+        answers, status = asyncio.run(scenario())
+        assert answers == [False, True]
+        assert status == db.STATUS_CANCELLED
+
     def test_cancel_racing_a_claim_is_honoured(self, tmp_path):
         # Whichever of cancel and the worker's claim wins, the download
         # must not complete once the cancel was accepted.

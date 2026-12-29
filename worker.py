@@ -81,9 +81,12 @@ class DownloadQueue:
         self._import_task: asyncio.Task | None = None
         self._workers: list[asyncio.Task] = []
         self._cancel_requested: set[int] = set()
-        # Records a worker is processing and that can still be cancelled
-        # (cleared once the finished file is about to be moved into place).
+        # Records a worker is handling, and the subset a cancel can still
+        # take effect on (dropped once the job's outcome is decided: the
+        # finished file is being moved into place, or a failure is being
+        # recorded).
         self._running: set[int] = set()
+        self._cancellable: set[int] = set()
         self._notify_task: asyncio.Task | None = None
         self._retention_task: asyncio.Task | None = None
 
@@ -224,7 +227,7 @@ class DownloadQueue:
         # recorded as cancelled too. Returns False when no worker is
         # running the record (anymore), so a cancel can't linger and hit a
         # later retry of it.
-        if download_id not in self._running:
+        if download_id not in self._cancellable:
             return False
 
         self._cancel_requested.add(download_id)
@@ -433,6 +436,7 @@ class DownloadQueue:
 
     async def _run_job(self, index: int, job: Job) -> None:
         self._running.add(job.download_id)
+        self._cancellable.add(job.download_id)
 
         try:
             await self._process(job)
@@ -443,9 +447,15 @@ class DownloadQueue:
             # it (e.g. a network error before the next progress tick).
             if job.download_id in self._cancel_requested:
                 e = DownloadCancelled(f"Download {job.download_id} cancelled")
+            # Decided: a cancel arriving from here on would be ignored (the
+            # job may be about to go back into the queue), so refuse it
+            # instead. Once the record is queued again, cancelling it works
+            # the normal way.
+            self._cancellable.discard(job.download_id)
             await self._record_failure(index, job, e)
         finally:
             self._running.discard(job.download_id)
+            self._cancellable.discard(job.download_id)
             self._cancel_requested.discard(job.download_id)
 
     async def _record_failure(self, index: int, job: Job, error: Exception) -> None:
@@ -525,9 +535,10 @@ class DownloadQueue:
         await self.db.update_download(
             job.download_id, status=db.STATUS_QUEUED, error=error,
         )
-        await self._publish(job.download_id, "queued")
-        await self._edit(job.status_message, notice)
 
+        # Registered right after the status change (no await in between),
+        # so a queued record always has an entry, a delayed requeue or a
+        # worker, and a cancel from now on finds and stops this one.
         previous = self._delayed.pop(job.download_id, None)
         if previous:
             previous[0].cancel()
@@ -535,15 +546,21 @@ class DownloadQueue:
         task = asyncio.create_task(self._put_later(job, delay))
         self._delayed[job.download_id] = (task, job)
 
+        await self._publish(job.download_id, "queued")
+        await self._edit(job.status_message, notice)
+
     async def _put_later(self, job: Job, delay: float) -> None:
         await asyncio.sleep(delay)
 
+        record = await self.db.get_download(job.download_id)
+
+        # Only now leave _delayed, with no await before _put below, so the
+        # record is never queued in the database without a queue entry.
         current = self._delayed.get(job.download_id)
         if not current or current[0] is not asyncio.current_task():
             return  # replaced or cancelled meanwhile
 
         del self._delayed[job.download_id]
-        record = await self.db.get_download(job.download_id)
 
         # Deleted, cancelled or already re-added meanwhile: nothing to do.
         if (
@@ -614,7 +631,7 @@ class DownloadQueue:
             # in a completed download.
             if record["id"] in self._cancel_requested:
                 raise DownloadCancelled(f"Download {record['id']} cancelled")
-            self._running.discard(record["id"])
+            self._cancellable.discard(record["id"])
 
             os.replace(tmp_path, dest_path)
         except BaseException:
